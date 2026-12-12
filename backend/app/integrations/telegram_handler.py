@@ -117,5 +117,8 @@ async def telegram_polling():
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                print(f"Telegram polling error: {error}")
+                import traceback
+
+                print(f"Telegram polling error: {type(error).__name__}: {repr(error)}")
+                traceback.print_exc()
                 await asyncio.sleep(5)
