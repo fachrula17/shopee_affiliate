@@ -16,12 +16,15 @@ const runDetail = ref(null)
 const loading = ref(false)
 const launching = ref(false)
 const dailyRunning = ref(false)
+const autoFollow = ref(true)
 const error = ref('')
 const notice = ref('')
 const realtimeActive = ref(false)
+const lastSyncTime = ref('')
 
 let pollTimer = null
 let realtimeChannel = null
+let knownRunIds = new Set()
 
 const currentTasks = computed(() => runDetail.value?.tasks || [])
 const currentRun = computed(() => runDetail.value?.run || null)
@@ -31,6 +34,28 @@ const publishingJobs = computed(() => runDetail.value?.publishing_jobs || [])
 
 const completedTasksCount = computed(() => {
   return currentTasks.value.filter(t => t.status === 'done').length
+})
+
+const activeWorkerTask = computed(() => {
+  return currentTasks.value.find(t => t.status === 'running') || null
+})
+
+const liveActivityText = computed(() => {
+  if (!currentRun.value) return 'Standby — menunggu produk berstatus waiting atau run baru.'
+  if (activeWorkerTask.value) {
+    const label = AGENT_META[activeWorkerTask.value.agent_name]?.title || activeWorkerTask.value.agent_name
+    return `⚡ ${label} sedang bekerja untuk "${runDetail.value?.product?.name || 'Produk'}"`
+  }
+  if (currentStatus.value === 'waiting_approval') {
+    return '💤 Semua 6 worker selesai & tidur — Manager menunggu approval Telegram Anda.'
+  }
+  if (currentStatus.value === 'completed') {
+    return '💤 Seluruh tim selesai & tidur — konten sudah terpublikasi.'
+  }
+  if (currentStatus.value === 'failed' || currentStatus.value === 'rejected') {
+    return '⚠️ Run berhenti (gagal / perlu revisi QA).'
+  }
+  return '⏳ Run dalam antrean...'
 })
 
 const selectedTask = computed(() => {
@@ -78,7 +103,12 @@ async function loadInitialData() {
     if (runsRes.ok) {
       const runsData = await runsRes.json()
       runs.value = runsData.runs || []
-      if (!selectedRunId.value && runs.value.length > 0) {
+      knownRunIds = new Set(runs.value.map(r => r.id))
+
+      const activeRun = runs.value.find(r => r.status === 'running' || r.status === 'queued')
+      if (activeRun) {
+        selectedRunId.value = activeRun.id
+      } else if (!selectedRunId.value && runs.value.length > 0) {
         selectedRunId.value = runs.value[0].id
       }
     }
@@ -86,6 +116,7 @@ async function loadInitialData() {
     if (selectedRunId.value) {
       await loadRunDetail(selectedRunId.value)
     }
+    syncPolling()
   } catch (err) {
     error.value = err.message || 'Gagal memuat Virtual Office.'
   } finally {
@@ -106,6 +137,7 @@ async function loadRunDetail(runId) {
       throw new Error(data.detail || 'Gagal memuat detail agent run.')
     }
     runDetail.value = data.data
+    lastSyncTime.value = new Date().toLocaleTimeString('id-ID')
 
     const runningTask = (data.data?.tasks || []).find(t => t.status === 'running')
     if (runningTask) {
@@ -121,7 +153,22 @@ async function refreshRunsList() {
     const res = await fetch(`${api}/agents/runs?limit=20`)
     if (!res.ok) return
     const data = await res.json()
-    runs.value = data.runs || []
+    const list = data.runs || []
+    runs.value = list
+    lastSyncTime.value = new Date().toLocaleTimeString('id-ID')
+
+    if (autoFollow.value && list.length > 0) {
+      const activeRun = list.find(r => r.status === 'running' || r.status === 'queued')
+      const brandNewRun = list.find(r => !knownRunIds.has(r.id))
+      const targetRun = activeRun || brandNewRun
+
+      if (targetRun && targetRun.id !== selectedRunId.value) {
+        selectedRunId.value = targetRun.id
+        await loadRunDetail(targetRun.id)
+      }
+    }
+
+    knownRunIds = new Set(list.map(r => r.id))
   } catch {
     // ignore background list refresh error
   }
@@ -200,16 +247,22 @@ function stopPolling() {
   }
 }
 
-function syncPollingForStatus(status) {
+function syncPolling() {
   stopPolling()
-  if (status === 'queued' || status === 'running') {
-    pollTimer = setInterval(async () => {
-      if (selectedRunId.value) {
-        await loadRunDetail(selectedRunId.value)
-        await refreshRunsList()
-      }
-    }, 2200)
-  }
+  const hasAnyActive =
+    currentStatus.value === 'queued' ||
+    currentStatus.value === 'running' ||
+    runs.value.some(r => r.status === 'queued' || r.status === 'running')
+
+  // Polling cepat 1.2s saat ada worker aktif; 3s saat standby untuk menangkap run otomatis baru
+  const intervalMs = hasAnyActive ? 1200 : 3000
+
+  pollTimer = setInterval(async () => {
+    await refreshRunsList()
+    if (selectedRunId.value) {
+      await loadRunDetail(selectedRunId.value)
+    }
+  }, intervalMs)
 }
 
 function setupSupabaseRealtime() {
@@ -220,17 +273,39 @@ function setupSupabaseRealtime() {
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'agent_runs' },
-      payload => {
+      async payload => {
         const changedId = payload.new?.id || payload.old?.id
-        refreshRunsList()
-        if (changedId && changedId === selectedRunId.value) {
-          loadRunDetail(selectedRunId.value)
+        const newStatus = payload.new?.status
+        await refreshRunsList()
+
+        if (
+          autoFollow.value &&
+          changedId &&
+          (payload.eventType === 'INSERT' || newStatus === 'running' || newStatus === 'queued')
+        ) {
+          selectedRunId.value = changedId
+          await loadRunDetail(changedId)
+        } else if (changedId && changedId === selectedRunId.value) {
+          await loadRunDetail(selectedRunId.value)
         }
       }
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'agent_tasks' },
+      payload => {
+        const changedRunId = payload.new?.run_id || payload.old?.run_id
+        if (changedRunId && changedRunId === selectedRunId.value) {
+          loadRunDetail(selectedRunId.value)
+        } else if (autoFollow.value && changedRunId && payload.new?.status === 'running') {
+          selectedRunId.value = changedRunId
+          loadRunDetail(changedRunId)
+        }
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'publishing_jobs' },
       payload => {
         const changedRunId = payload.new?.run_id || payload.old?.run_id
         if (changedRunId && changedRunId === selectedRunId.value) {
@@ -264,8 +339,8 @@ watch(selectedRunId, async newId => {
   }
 })
 
-watch(currentStatus, newStatus => {
-  syncPollingForStatus(newStatus)
+watch(currentStatus, () => {
+  syncPolling()
 })
 
 onMounted(() => {
@@ -293,8 +368,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="header-badges">
-        <span class="live-pill" :class="{ active: realtimeActive || currentStatus === 'running' }">
-          {{ realtimeActive ? '● Realtime Connected' : currentStatus === 'running' ? '● Live Polling' : '○ Standby' }}
+        <label class="autofollow-toggle">
+          <input type="checkbox" v-model="autoFollow" />
+          <span>Auto-Ikuti Run Aktif</span>
+        </label>
+
+        <span class="live-pill active">
+          {{ realtimeActive ? '● Realtime + Live Sync' : '● Live Sync Aktif' }}
+          <template v-if="lastSyncTime"> · {{ lastSyncTime }}</template>
         </span>
 
         <RouterLink to="/approval" class="nav-cta">
@@ -361,6 +442,7 @@ onBeforeUnmount(() => {
         <span class="status-chip" :class="`chip-${currentStatus}`">
           {{ RUN_STATUS_LABELS[currentStatus] || currentStatus }}
         </span>
+        <span class="live-activity-text">{{ liveActivityText }}</span>
       </div>
 
       <div class="progress-wrap">
@@ -587,6 +669,29 @@ h3 {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.autofollow-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border-radius: 999px;
+  background: #1e293b;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.autofollow-toggle input {
+  width: auto;
+  margin: 0;
+}
+
+.live-activity-text {
+  font-size: 12px;
+  color: #93c5fd;
 }
 
 .live-pill {

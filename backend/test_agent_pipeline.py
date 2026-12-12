@@ -15,7 +15,7 @@ from app.integrations.telegram_handler import _auto_publish_after_approval
 from app.schemas.agent_schema import AgentTaskData
 from app.services.gemini_service import generate_json
 from app.services.orchestrator import get_agent_run_detail, list_agent_runs
-from app.services.scheduler_service import process_waiting_products
+from app.services.scheduler_service import get_configured_slots, process_waiting_products
 from test_threads_integration import FakeDB
 
 
@@ -224,6 +224,12 @@ class AgentPipelineTests(unittest.TestCase):
         self.assertEqual(result["runs"][0]["product_id"], p_wait)
         mock_wf.assert_called_once()
         self.assertEqual(store["products"][1]["status"], "done")
+
+    def test_default_daily_slots_are_5_times_a_day(self):
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("DAILY_AUTOMATION_SLOTS", None)
+            self.assertEqual(get_configured_slots(), ["08:00", "12:00", "16:00", "18:00", "20:00"])
 
 
 if __name__ == "__main__":

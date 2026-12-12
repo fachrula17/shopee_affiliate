@@ -151,6 +151,20 @@ def run_sequential_workflow(run_id: UUID) -> dict:
         notification_errors = []
 
         if chat_id:
+            product_name = None
+            try:
+                prod_resp = (
+                    client.table("products")
+                    .select("name")
+                    .eq("id", str(product_id))
+                    .limit(1)
+                    .execute()
+                )
+                if prod_resp.data:
+                    product_name = prod_resp.data[0].get("name")
+            except Exception:
+                product_name = None
+
             jobs_response = (
                 client.table("publishing_jobs")
                 .select("*")
@@ -165,7 +179,8 @@ def run_sequential_workflow(run_id: UUID) -> dict:
                 try:
                     send_approval_message_sync(
                         chat_id=chat_id,
-                        job=job
+                        job=job,
+                        product_name=product_name,
                     )
                     notifications_sent += 1
 

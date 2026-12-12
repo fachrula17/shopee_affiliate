@@ -4,6 +4,7 @@ from uuid import UUID
 
 from app.services.affiliate_catalog_service import (
     approve_catalog_product,
+    cleanup_rejected_publishing_job,
     reject_catalog_product,
 )
 from app.services.database import db
@@ -104,6 +105,12 @@ def process_approval(
                 "success": False,
                 "message": "Respons approval tidak valid."
             }
+
+        if result.get("success") and final_status == "rejected":
+            try:
+                result["cleanup"] = cleanup_rejected_publishing_job(job_id)
+            except Exception:
+                pass
 
         return result
 

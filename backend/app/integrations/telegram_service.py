@@ -74,7 +74,8 @@ async def get_telegram_updates() -> dict:
 
 async def send_approval_message(
     chat_id: str,
-    job: dict
+    job: dict,
+    product_name: str | None = None,
 ) -> dict:
     if not TELEGRAM_API_URL:
         raise RuntimeError(
@@ -89,8 +90,10 @@ async def send_approval_message(
     if len(caption) > 2500:
         caption = caption[:2500] + "..."
 
+    product_line = f"Produk: {product_name}\n" if product_name else ""
     message = (
         "📋 SHOPEE AFFILIATE OFFICE\n\n"
+        f"{product_line}"
         f"Platform: {platform}\n"
         f"Job ID: {job_id}\n\n"
         "CAPTION:\n"
@@ -315,7 +318,8 @@ async def send_test_callback_message(chat_id: str) -> dict:
 
 def send_approval_message_sync(
     chat_id: str,
-    job: dict
+    job: dict,
+    product_name: str | None = None,
 ) -> dict:
     if not TELEGRAM_API_URL:
         raise RuntimeError(
@@ -329,8 +333,10 @@ def send_approval_message_sync(
     if len(caption) > 2500:
         caption = caption[:2500] + "..."
 
+    product_line = f"Produk: {product_name}\n" if product_name else ""
     message = (
         "📋 SHOPEE AFFILIATE OFFICE\n\n"
+        f"{product_line}"
         f"Platform: {platform}\n"
         f"Job ID: {job_id}\n\n"
         "CAPTION:\n"

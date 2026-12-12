@@ -129,15 +129,18 @@ async def process_callback(callback: dict):
                         asyncio.to_thread(process_waiting_products, 3)
                     )
                 else:
+                    product_name = result.get("product_name") or result.get("catalog_id")
                     await answer_telegram_callback(
                         callback_id,
-                        "Produk ditolak.",
+                        "Produk ditolak & datanya dihapus.",
                     )
                     if message_id is not None:
                         await edit_telegram_message(
                             chat_id,
                             message_id,
-                            f"❌ PRODUK DITOLAK\nCatalog ID: {result.get('catalog_id')}",
+                            f"❌ PRODUK DITOLAK & DIHAPUS\n"
+                            f"Produk: {product_name}\n"
+                            "Data di katalog, tabel produk, dan file gambar terkait telah dihapus.",
                         )
             else:
                 await answer_telegram_callback(

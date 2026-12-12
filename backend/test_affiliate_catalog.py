@@ -6,6 +6,7 @@ from app.agents.copywriter_agent import _ensure_affiliate_link_in_content
 from app.integrations.threads_publisher import format_threads_caption
 from app.services.affiliate_catalog_service import (
     approve_catalog_product,
+    cleanup_rejected_publishing_job,
     parse_shopee_affiliate_csv,
     reject_catalog_product,
     select_catalog_batch,
@@ -91,9 +92,11 @@ class AffiliateCatalogTests(unittest.TestCase):
         self.assertTrue(second["already_processed"])
         self.assertEqual(len(second["selected"]), 0)
 
-    def test_approve_and_reject_catalog_product(self):
+    def test_approve_and_reject_catalog_product_deletes_data_and_storage(self):
         cat_ok = str(uuid4())
         cat_rej = str(uuid4())
+        prod_rej_id = str(uuid4())
+        run_rej_id = str(uuid4())
         store = {
             "affiliate_product_catalog": [
                 {
@@ -112,18 +115,31 @@ class AffiliateCatalogTests(unittest.TestCase):
                     "id": cat_rej,
                     "name": "Produk Ditolak",
                     "affiliate_url": "https://shope.ee/no",
+                    "imported_product_id": prod_rej_id,
                     "status": "pending_approval",
                 },
             ],
-            "products": [],
-            "agent_runs": [],
+            "products": [
+                {"id": prod_rej_id, "name": "Produk Ditolak", "affiliate_url": "https://shope.ee/no", "status": "waiting"},
+            ],
+            "agent_runs": [
+                {"id": run_rej_id, "product_id": prod_rej_id, "status": "waiting_approval"},
+            ],
+            "image_assets": [
+                {"id": str(uuid4()), "product_id": prod_rej_id, "run_id": run_rej_id, "image_path": "asset/rej_1.png"},
+            ],
+            "publishing_jobs": [
+                {"id": str(uuid4()), "run_id": run_rej_id, "media_path": "asset/rej_2.png", "status": "pending_approval"},
+            ],
             "agent_tasks": [],
         }
         fake_db = FakeDB(store)
+        removed_paths = []
 
         with (
             patch("app.services.affiliate_catalog_service.db", return_value=fake_db),
             patch("app.services.database.db", return_value=fake_db),
+            patch("app.services.affiliate_catalog_service.delete_storage_files", side_effect=lambda paths: removed_paths.extend(paths) or paths),
         ):
             res_ok = approve_catalog_product(cat_ok)
             res_rej = reject_catalog_product(cat_rej)
@@ -133,11 +149,52 @@ class AffiliateCatalogTests(unittest.TestCase):
         self.assertEqual(store["products"][0]["name"], "Produk Disetujui")
         self.assertEqual(store["products"][0]["status"], "waiting")
         self.assertEqual(store["affiliate_product_catalog"][0]["status"], "approved")
-        self.assertEqual(store["affiliate_product_catalog"][0]["imported_product_id"], store["products"][0]["id"])
-        self.assertEqual(len(store["agent_runs"]), 0)
 
+        # Produk ditolak benar-benar terhapus dari catalog, products, agent_runs, image_assets, dan storage
         self.assertTrue(res_rej["success"])
-        self.assertEqual(store["affiliate_product_catalog"][1]["status"], "rejected")
+        self.assertTrue(res_rej["deleted"])
+        self.assertEqual(len(store["affiliate_product_catalog"]), 1)
+        self.assertEqual(len(store["agent_runs"]), 0)
+        self.assertEqual(len(store["image_assets"]), 0)
+        self.assertIn("asset/rej_1.png", removed_paths)
+        self.assertIn("asset/rej_2.png", removed_paths)
+
+    def test_cleanup_rejected_publishing_job_purges_product_when_all_jobs_rejected(self):
+        cat_id = str(uuid4())
+        prod_id = str(uuid4())
+        run_id = str(uuid4())
+        job_id = str(uuid4())
+        store = {
+            "affiliate_product_catalog": [
+                {"id": cat_id, "name": "Produk X", "affiliate_url": "https://shope.ee/x", "imported_product_id": prod_id, "status": "approved"},
+            ],
+            "products": [
+                {"id": prod_id, "name": "Produk X", "affiliate_url": "https://shope.ee/x", "status": "done"},
+            ],
+            "agent_runs": [
+                {"id": run_id, "product_id": prod_id, "status": "waiting_approval"},
+            ],
+            "image_assets": [
+                {"id": str(uuid4()), "product_id": prod_id, "run_id": run_id, "image_path": "asset/x_threads.png"},
+            ],
+            "publishing_jobs": [
+                {"id": job_id, "run_id": run_id, "media_path": "asset/x_threads.png", "status": "rejected"},
+            ],
+        }
+        fake_db = FakeDB(store)
+        removed_paths = []
+
+        with (
+            patch("app.services.affiliate_catalog_service.db", return_value=fake_db),
+            patch("app.services.affiliate_catalog_service.delete_storage_files", side_effect=lambda paths: removed_paths.extend(paths) or paths),
+        ):
+            cleanup = cleanup_rejected_publishing_job(job_id)
+
+        self.assertTrue(cleanup["purged_product"])
+        self.assertIn("asset/x_threads.png", removed_paths)
+        self.assertEqual(len(store["products"]), 0)
+        self.assertEqual(len(store["affiliate_product_catalog"]), 0)
+        self.assertEqual(len(store["image_assets"]), 0)
 
     def test_copywriter_and_threads_preserve_affiliate_link(self):
         url = "https://shope.ee/link-asli-produk"

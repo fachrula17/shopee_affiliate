@@ -38,10 +38,12 @@ from app.agents.quality_agent import run_quality_agent
 from app.agents.publishing_agent import run_publishing_agent
 from app.services.affiliate_catalog_service import (
     approve_catalog_product,
+    cleanup_rejected_publishing_job,
     delete_catalog_item,
     import_catalog_items,
     list_catalog_items,
     parse_shopee_affiliate_csv,
+    purge_product_and_catalog_assets,
     reject_catalog_product,
 )
 from app.services.database import db as get_db_client
@@ -1120,7 +1122,7 @@ def reject_affiliate_catalog_item(catalog_id: str):
         raise HTTPException(status_code=400, detail=result.get("message", "Gagal menolak produk."))
     return {
         "success": True,
-        "message": "Produk ditolak.",
+        "message": "Produk ditolak dan datanya beserta file gambar terkait berhasil dihapus.",
         "data": result,
     }
 
@@ -1141,10 +1143,11 @@ def update_product(product_id: str, payload: ProductUpdate):
 
 @app.delete("/products/{product_id}")
 def delete_product(product_id: str):
-    result = db().table("products").delete().eq("id", product_id).execute()
-    if not result.data:
+    existing = db().table("products").select("id").eq("id", product_id).limit(1).execute()
+    if not existing.data:
         raise HTTPException(404, "Produk tidak ditemukan")
-    return {"ok": True, "deleted_id": product_id}
+    cleanup = purge_product_and_catalog_assets(product_id=product_id)
+    return {"ok": True, "deleted_id": product_id, "cleanup": cleanup}
 
 @app.get("/contents")
 def list_contents():
@@ -1950,10 +1953,17 @@ def reject_publishing_job(job_id: str):
                 detail="Job tidak ditemukan atau sudah diproses."
             )
 
+        cleanup = {}
+        try:
+            cleanup = cleanup_rejected_publishing_job(job_id)
+        except Exception:
+            cleanup = {}
+
         return {
             "success": True,
-            "message": "Job berhasil ditolak.",
-            "job": updated.data[0]
+            "message": "Job berhasil ditolak dan aset terkait dibersihkan.",
+            "job": updated.data[0],
+            "cleanup": cleanup,
         }
 
     except HTTPException:

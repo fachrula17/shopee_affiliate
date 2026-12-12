@@ -168,6 +168,10 @@ async function approveItem(item) {
 }
 
 async function rejectItem(item) {
+  if (!confirm(`Tolak "${item.name}"? Data di katalog, tabel produk, dan file gambar terkait akan dihapus permanen.`)) {
+    return
+  }
+
   actionId.value = item.id
   error.value = ''
   notice.value = ''
@@ -178,7 +182,7 @@ async function rejectItem(item) {
     if (!res.ok) {
       throw new Error(data.detail || 'Gagal menolak produk.')
     }
-    notice.value = `"${item.name}" ditolak.`
+    notice.value = data.message || `"${item.name}" ditolak dan seluruh data/gambar terkait telah dihapus.`
     await loadCatalog()
   } catch (err) {
     error.value = err.message
@@ -221,7 +225,7 @@ onMounted(loadCatalog)
         <p class="eyebrow">SHOPEE AFFILIATE / CATALOG IMPORT</p>
         <h1>Katalog Produk Shopee Affiliate</h1>
         <p class="subtitle">
-          Import list CSV Shopee Affiliate Anda. Research Agent memilih 3 produk (08:00, 11:00, 19:00 WIB) untuk approval Telegram sebelum dikerjakan Copywriter.
+          Import list CSV Shopee Affiliate Anda. Research &amp; Publish berjalan 5 slot sehari (08:00, 12:00, 16:00, 18:00, 20:00 WIB) dengan approval Telegram.
         </p>
       </div>
 
@@ -364,13 +368,13 @@ onMounted(loadCatalog)
             </button>
 
             <button
-              v-if="item.status === 'pending_approval' || item.status === 'available'"
+              v-if="item.status === 'pending_approval' || item.status === 'available' || item.status === 'approved'"
               type="button"
               class="reject-btn"
               :disabled="actionId === item.id"
               @click="rejectItem(item)"
             >
-              ✕ Tolak
+              ✕ Tolak &amp; Hapus
             </button>
 
             <button

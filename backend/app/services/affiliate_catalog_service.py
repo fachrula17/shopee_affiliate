@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.services.database import db
+from app.services.image_storage import delete_storage_files
 
 
 WIB_TZ = timezone(timedelta(hours=7))
@@ -483,6 +484,206 @@ def approve_catalog_product(catalog_id: str) -> dict:
     }
 
 
+def purge_product_and_catalog_assets(
+    product_id: str | None = None,
+    catalog_id: str | None = None,
+    affiliate_url: str | None = None,
+) -> dict:
+    """
+    Menghapus data produk yang ditolak dari `products`, `affiliate_product_catalog`,
+    `agent_runs`/`image_assets`, serta menghapus file gambar terkait di Supabase Storage.
+    """
+
+    client = db()
+    product_ids: set[str] = set()
+    catalog_ids: set[str] = set()
+    urls: set[str] = set()
+
+    if product_id:
+        product_ids.add(str(product_id))
+    if catalog_id:
+        catalog_ids.add(str(catalog_id))
+    if affiliate_url:
+        urls.add(str(affiliate_url))
+
+    if catalog_id:
+        cat_resp = (
+            client.table("affiliate_product_catalog")
+            .select("id, imported_product_id, affiliate_url")
+            .eq("id", str(catalog_id))
+            .limit(1)
+            .execute()
+        )
+        for row in (cat_resp.data or []):
+            if row.get("imported_product_id"):
+                product_ids.add(str(row["imported_product_id"]))
+            if row.get("affiliate_url"):
+                urls.add(str(row["affiliate_url"]))
+
+    if product_id:
+        prod_resp = (
+            client.table("products")
+            .select("id, affiliate_url")
+            .eq("id", str(product_id))
+            .limit(1)
+            .execute()
+        )
+        for row in (prod_resp.data or []):
+            if row.get("affiliate_url"):
+                urls.add(str(row["affiliate_url"]))
+
+    for url in list(urls):
+        by_url_prod = (
+            client.table("products")
+            .select("id")
+            .eq("affiliate_url", url)
+            .execute()
+        )
+        for row in (by_url_prod.data or []):
+            product_ids.add(str(row["id"]))
+
+        by_url_cat = (
+            client.table("affiliate_product_catalog")
+            .select("id")
+            .eq("affiliate_url", url)
+            .execute()
+        )
+        for row in (by_url_cat.data or []):
+            catalog_ids.add(str(row["id"]))
+
+    for pid in list(product_ids):
+        by_imp_cat = (
+            client.table("affiliate_product_catalog")
+            .select("id")
+            .eq("imported_product_id", pid)
+            .execute()
+        )
+        for row in (by_imp_cat.data or []):
+            catalog_ids.add(str(row["id"]))
+
+    run_ids: set[str] = set()
+    for pid in product_ids:
+        runs_resp = (
+            client.table("agent_runs")
+            .select("id")
+            .eq("product_id", pid)
+            .execute()
+        )
+        for row in (runs_resp.data or []):
+            run_ids.add(str(row["id"]))
+
+    storage_paths: list[str] = []
+
+    for pid in product_ids:
+        assets_resp = (
+            client.table("image_assets")
+            .select("id, image_path")
+            .eq("product_id", pid)
+            .execute()
+        )
+        for row in (assets_resp.data or []):
+            if row.get("image_path"):
+                storage_paths.append(row["image_path"])
+
+    for rid in run_ids:
+        run_assets_resp = (
+            client.table("image_assets")
+            .select("id, image_path")
+            .eq("run_id", rid)
+            .execute()
+        )
+        for row in (run_assets_resp.data or []):
+            if row.get("image_path"):
+                storage_paths.append(row["image_path"])
+
+        jobs_resp = (
+            client.table("publishing_jobs")
+            .select("id, media_path")
+            .eq("run_id", rid)
+            .execute()
+        )
+        for row in (jobs_resp.data or []):
+            if row.get("media_path"):
+                storage_paths.append(row["media_path"])
+
+    deleted_files = delete_storage_files(storage_paths)
+
+    for pid in product_ids:
+        client.table("image_assets").delete().eq("product_id", pid).execute()
+    for rid in run_ids:
+        client.table("image_assets").delete().eq("run_id", rid).execute()
+        client.table("agent_runs").delete().eq("id", rid).execute()
+
+    for pid in product_ids:
+        client.table("products").delete().eq("id", pid).execute()
+    for cid in catalog_ids:
+        client.table("affiliate_product_catalog").delete().eq("id", cid).execute()
+
+    return {
+        "deleted_products": len(product_ids),
+        "deleted_catalog_items": len(catalog_ids),
+        "deleted_storage_files": deleted_files,
+    }
+
+
+def cleanup_rejected_publishing_job(job_id: str) -> dict:
+    """
+    Saat publishing_job ditolak, hapus file gambarnya di Storage jika tidak dipakai job lain,
+    dan jika seluruh job dalam run tersebut ditolak, hapus produk beserta katalog & asetnya.
+    """
+
+    client = db()
+    job_resp = (
+        client.table("publishing_jobs")
+        .select("id, run_id, media_path, status")
+        .eq("id", str(job_id))
+        .limit(1)
+        .execute()
+    )
+    if not job_resp.data:
+        return {"deleted_storage_files": [], "purged_product": False}
+
+    job = job_resp.data[0]
+    run_id = job.get("run_id")
+    media_path = job.get("media_path")
+    deleted_files: list[str] = []
+
+    if media_path:
+        deleted_files = delete_storage_files([media_path])
+        client.table("image_assets").delete().eq("image_path", media_path).execute()
+
+    purged_product = False
+    if run_id:
+        sibling_resp = (
+            client.table("publishing_jobs")
+            .select("id, status")
+            .eq("run_id", str(run_id))
+            .execute()
+        )
+        siblings = sibling_resp.data or []
+        active_statuses = {"pending_approval", "approved", "publishing", "published"}
+        has_active_or_published = any(
+            s.get("status") in active_statuses for s in siblings
+        )
+        if siblings and not has_active_or_published:
+            run_resp = (
+                client.table("agent_runs")
+                .select("product_id")
+                .eq("id", str(run_id))
+                .limit(1)
+                .execute()
+            )
+            product_id = run_resp.data[0].get("product_id") if run_resp.data else None
+            if product_id:
+                purge_product_and_catalog_assets(product_id=str(product_id))
+                purged_product = True
+
+    return {
+        "deleted_storage_files": deleted_files,
+        "purged_product": purged_product,
+    }
+
+
 def reject_catalog_product(catalog_id: str) -> dict:
     try:
         normalized = str(UUID(catalog_id))
@@ -490,25 +691,31 @@ def reject_catalog_product(catalog_id: str) -> dict:
         return {"success": False, "message": "ID produk katalog tidak valid."}
 
     client = db()
-    updated = (
+    item_resp = (
         client.table("affiliate_product_catalog")
-        .update({
-            "status": "rejected",
-            "updated_at": _now_utc_iso(),
-        })
+        .select("id, name, affiliate_url, imported_product_id, status")
         .eq("id", normalized)
-        .in_("status", ["pending_approval", "available"])
+        .limit(1)
         .execute()
     )
-    if not updated.data:
+    if not item_resp.data:
         return {
             "success": False,
-            "message": "Produk tidak ditemukan atau sudah diproses.",
+            "message": "Produk tidak ditemukan atau sudah dihapus.",
         }
+
+    item = item_resp.data[0]
+    purge_summary = purge_product_and_catalog_assets(
+        product_id=item.get("imported_product_id"),
+        catalog_id=normalized,
+        affiliate_url=item.get("affiliate_url"),
+    )
 
     return {
         "success": True,
         "decision": "rejected",
+        "deleted": True,
         "catalog_id": normalized,
-        "item": updated.data[0],
+        "product_name": item.get("name"),
+        **purge_summary,
     }

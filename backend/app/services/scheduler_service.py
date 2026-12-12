@@ -9,6 +9,7 @@ from app.integrations.telegram_service import (
     send_product_approval_message_sync,
     send_telegram_message,
 )
+from app.integrations.threads_publisher import publish_approved_threads_jobs
 from app.services.affiliate_catalog_service import select_catalog_batch
 from app.services.database import db
 from app.services.orchestrator import (
@@ -18,7 +19,7 @@ from app.services.orchestrator import (
 
 
 WIB_TZ = timezone(timedelta(hours=7))
-DEFAULT_SLOTS = ["08:00", "11:00", "19:00"]
+DEFAULT_SLOTS = ["08:00", "12:00", "16:00", "18:00", "20:00"]
 
 
 def get_configured_slots() -> list[str]:
@@ -180,7 +181,9 @@ def run_daily_automation(
 
 async def daily_automation_loop() -> None:
     """
-    Loop scheduler 3 slot harian (08:00, 11:00, 19:00 WIB) untuk Research + Telegram Product Approval.
+    Loop scheduler 5 slot harian (08:00, 12:00, 16:00, 18:00, 20:00 WIB):
+    1. Research memilih maks 3 produk dari katalog dan mengirim approval produk ke Telegram.
+    2. Mempublish job Threads yang SUDAH berstatus 'approved' dari Telegram approval.
     Aktif jika ENABLE_DAILY_SCHEDULER=true.
     """
 
@@ -200,13 +203,25 @@ async def daily_automation_loop() -> None:
                     active_slot,
                     3,
                 )
+                pub_result = await asyncio.to_thread(
+                    publish_approved_threads_jobs,
+                    10,
+                )
                 chat_id = os.getenv("TELEGRAM_CHAT_ID")
                 if chat_id and result.get("selected_count", 0) > 0:
                     await send_telegram_message(
                         chat_id=chat_id,
                         message=(
-                            f"🕗 <b>Research Slot {active_slot} WIB</b>\n"
+                            f"🕗 <b>Slot {active_slot} WIB</b>\n"
                             f"{result['selected_count']} produk rekomendasi dikirim untuk approval Anda."
+                        ),
+                    )
+                if chat_id and pub_result.get("published_count", 0) > 0:
+                    await send_telegram_message(
+                        chat_id=chat_id,
+                        message=(
+                            f"🚀 <b>Publish Slot {active_slot} WIB</b>\n"
+                            f"{pub_result['published_count']} konten Threads yang sudah di-approve berhasil dipublikasikan."
                         ),
                     )
 

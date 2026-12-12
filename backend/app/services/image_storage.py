@@ -53,3 +53,23 @@ def upload_image(
         )
 
     return storage_path
+
+
+def delete_storage_files(paths: list[str]) -> list[str]:
+    """
+    Menghapus file gambar dari Supabase Storage bucket `image-assets`.
+    Mengembalikan daftar path yang diproses untuk dihapus.
+    """
+
+    unique_paths = list(dict.fromkeys(
+        str(p).strip() for p in paths if p and str(p).strip()
+    ))
+    if not unique_paths:
+        return []
+
+    try:
+        db().storage.from_(BUCKET_NAME).remove(unique_paths)
+    except Exception as exc:
+        print(f"Gagal menghapus file storage {unique_paths}: {exc}")
+
+    return unique_paths

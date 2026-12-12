@@ -184,6 +184,18 @@ function createWorkstation(def) {
   ring.position.y = 0.05
   group.add(ring)
 
+  // Active working dashed halo ring (spins when running)
+  const workHaloGeo = new THREE.TorusGeometry(isManager ? 1.92 : 1.52, 0.03, 8, 24, Math.PI * 1.4)
+  const workHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.0
+  })
+  const workHalo = new THREE.Mesh(workHaloGeo, workHaloMat)
+  workHalo.rotation.x = Math.PI / 2
+  workHalo.position.y = 0.07
+  group.add(workHalo)
+
   // Desk top
   const deskGeo = new THREE.BoxGeometry(deskWidth, 0.08, deskDepth)
   const deskMat = new THREE.MeshStandardMaterial({
@@ -375,6 +387,8 @@ function createWorkstation(def) {
     def,
     group,
     ringMat,
+    workHalo,
+    workHaloMat,
     ledMat,
     screenMat,
     visorMat,
@@ -639,6 +653,14 @@ function animate() {
 
   let activeAgentName = null
 
+  // Cari worker (non-manager) yang sedang running terlebih dahulu
+  for (const def of STATION_DEFS) {
+    if (def.name !== 'manager' && (statuses[def.name] || 'idle') === 'running') {
+      activeAgentName = def.name
+      break
+    }
+  }
+
   for (const def of STATION_DEFS) {
     const st = stationObjects[def.name]
     if (!st) continue
@@ -652,47 +674,59 @@ function animate() {
     st.screenMat.color.setHex(statusColor)
     st.screenMat.emissive.setHex(statusColor)
 
-    st.ringMat.opacity = isSelected ? 0.85 : status === 'running' ? 0.5 : 0.16
+    st.ringMat.opacity = isSelected ? 0.85 : status === 'running' ? 0.55 : 0.16
     st.beacon.rotation.y = elapsed * 1.4
     st.zzzGroup.visible = false
+    st.workHaloMat.opacity = 0
 
     if (status === 'running') {
-      activeAgentName = def.name
-      const pulse = 0.65 + 0.45 * Math.sin(elapsed * 5.0)
-      st.ledMat.emissiveIntensity = 1.5
+      const pulse = 0.65 + 0.45 * Math.sin(elapsed * 6.0)
+      st.ledMat.emissiveIntensity = 1.6
       st.screenMat.emissiveIntensity = pulse
-      st.visorMat.emissiveIntensity = 1.4
-      st.beacon.position.y = 1.9 + Math.sin(elapsed * 4.5) * 0.09
-      // Active working animation: leaning forward, fast typing, head scanning screen
-      st.avatarGroup.rotation.x = 0.12 + Math.sin(elapsed * 3.5) * 0.04
-      st.avatarGroup.rotation.y = Math.sin(elapsed * 1.8) * 0.12
+      st.visorMat.emissiveIntensity = 1.5
+      st.beacon.position.y = 1.92 + Math.sin(elapsed * 5.0) * 0.1
+      st.workHaloMat.opacity = 0.85
+      st.workHalo.rotation.z = elapsed * 2.4
+
+      if (def.name === 'manager' && activeAgentName && stationObjects[activeAgentName]) {
+        const targetPos = stationObjects[activeAgentName].def.pos
+        const dx = targetPos[0] - def.pos[0]
+        const dz = targetPos[2] - def.pos[2]
+        const lookAngle = Math.atan2(dx, dz)
+        st.avatarGroup.rotation.y = lookAngle * 0.45
+        st.head.rotation.y = lookAngle * 0.45 + Math.sin(elapsed * 2.5) * 0.12
+      } else {
+        st.avatarGroup.rotation.y = Math.sin(elapsed * 2.0) * 0.14
+        st.head.rotation.y = Math.sin(elapsed * 3.0) * 0.26
+      }
+
+      st.avatarGroup.rotation.x = 0.14 + Math.sin(elapsed * 4.0) * 0.05
       st.avatarGroup.position.set(
-        Math.sin(elapsed * 2.2) * 0.04,
-        0.5 + Math.abs(Math.sin(elapsed * 4.0)) * 0.045,
+        Math.sin(elapsed * 2.6) * 0.045,
+        0.5 + Math.abs(Math.sin(elapsed * 4.5)) * 0.055,
         -0.46
       )
-      st.leftArm.rotation.x = -Math.PI / 2.6 + Math.sin(elapsed * 16.0) * 0.28
-      st.rightArm.rotation.x = -Math.PI / 2.6 - Math.sin(elapsed * 16.0) * 0.28
-      st.head.rotation.x = -0.05 + Math.sin(elapsed * 3.0) * 0.06
-      st.head.rotation.y = Math.sin(elapsed * 2.6) * 0.24
+      st.leftArm.rotation.x = -Math.PI / 2.5 + Math.sin(elapsed * 18.0) * 0.32
+      st.rightArm.rotation.x = -Math.PI / 2.5 - Math.sin(elapsed * 18.0) * 0.32
+      st.head.rotation.x = -0.05 + Math.sin(elapsed * 3.2) * 0.06
     } else if (status === 'done' || status === 'completed') {
       // Sleeping animation: slump forward resting on desk with gentle breathing + Zzz bubbles
       const breath = Math.sin(elapsed * 1.6 + def.pos[0])
-      st.ledMat.emissiveIntensity = 0.45
-      st.screenMat.emissiveIntensity = 0.22
-      st.visorMat.emissiveIntensity = 0.08
-      st.beacon.position.y = 1.86
-      st.avatarGroup.position.set(0, 0.46 + breath * 0.015, -0.36)
-      st.avatarGroup.rotation.x = 0.58 + breath * 0.03
+      st.ledMat.emissiveIntensity = 0.35
+      st.screenMat.emissiveIntensity = 0.18
+      st.visorMat.emissiveIntensity = 0.05
+      st.beacon.position.y = 1.85
+      st.avatarGroup.position.set(0, 0.45 + breath * 0.015, -0.34)
+      st.avatarGroup.rotation.x = 0.65 + breath * 0.03
       st.avatarGroup.rotation.y = 0.08
-      st.leftArm.rotation.x = -Math.PI / 2.1
-      st.rightArm.rotation.x = -Math.PI / 2.1
-      st.head.rotation.x = 0.45 + breath * 0.04
+      st.leftArm.rotation.x = -Math.PI / 2.0
+      st.rightArm.rotation.x = -Math.PI / 2.0
+      st.head.rotation.x = 0.48 + breath * 0.04
       st.head.rotation.y = 0.18
       st.zzzGroup.visible = true
       st.zzzBubbles.forEach((b, idx) => {
         const phase = (elapsed * 0.9 + idx * 0.33) % 1
-        b.position.y = phase * 0.55
+        b.position.y = phase * 0.6
         b.position.x = idx * 0.1 + Math.sin(elapsed * 2 + idx) * 0.04
         b.scale.setScalar(0.75 + phase * 0.55)
       })
