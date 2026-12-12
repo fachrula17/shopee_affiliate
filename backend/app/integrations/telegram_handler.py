@@ -93,7 +93,7 @@ async def _safe_edit_message(chat_id: str, message_id: int | None, text: str) ->
         print(f"[Telegram] Gagal edit pesan ({message_id}): {exc}")
 
 
-async def process_callback(callback: dict):
+async def process_callback(callback: dict, await_tasks: bool = False):
     callback_id = callback.get("id")
     callback_data = callback.get("data", "")
     sender = callback.get("from", {})
@@ -142,9 +142,12 @@ async def process_callback(callback: dict):
                         f"Produk: {product_name}\n"
                         "Status Produk: waiting → Copywriter & tim AI sedang memproses otomatis...",
                     )
-                    asyncio.create_task(
-                        asyncio.to_thread(process_waiting_products, 3)
-                    )
+                    if await_tasks:
+                        await asyncio.to_thread(process_waiting_products, 1)
+                    else:
+                        asyncio.create_task(
+                            asyncio.to_thread(process_waiting_products, 1)
+                        )
                 else:
                     product_name = result.get("product_name") or result.get("catalog_id")
                     await answer_telegram_callback(
@@ -196,12 +199,18 @@ async def process_callback(callback: dict):
             )
 
             if decision == "approved" and result.get("job_id"):
-                asyncio.create_task(
-                    _auto_publish_after_approval(
+                if await_tasks:
+                    await _auto_publish_after_approval(
                         chat_id=chat_id,
                         job_id=str(result["job_id"]),
                     )
-                )
+                else:
+                    asyncio.create_task(
+                        _auto_publish_after_approval(
+                            chat_id=chat_id,
+                            job_id=str(result["job_id"]),
+                        )
+                    )
         else:
             await answer_telegram_callback(
                 callback_id,

@@ -508,7 +508,7 @@ async def telegram_webhook(
     update = await request.json()
     callback = update.get("callback_query")
     if callback:
-        await process_callback(callback)
+        await process_callback(callback, await_tasks=True)
 
     return {"ok": True}
 
