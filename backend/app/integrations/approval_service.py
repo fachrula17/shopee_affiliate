@@ -2,12 +2,16 @@
 import os
 from uuid import UUID
 
+from dotenv import load_dotenv
+
 from app.services.affiliate_catalog_service import (
     approve_catalog_product,
     cleanup_rejected_publishing_job,
     reject_catalog_product,
 )
 from app.services.database import db
+
+load_dotenv()
 
 
 def _verify_telegram_user(telegram_user_id: str) -> dict | None:

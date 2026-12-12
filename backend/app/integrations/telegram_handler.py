@@ -1,10 +1,12 @@
 
 import asyncio
+import html
 import os
-
+import traceback
 from uuid import UUID
 
 import httpx
+from dotenv import load_dotenv
 
 from app.integrations.approval_service import (
     process_approval,
@@ -19,12 +21,16 @@ from app.integrations.threads_publisher import publish_threads_job
 from app.services.database import db
 from app.services.scheduler_service import process_waiting_products
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+load_dotenv()
 
-API_URL = (
-    f"https://api.telegram.org/bot{BOT_TOKEN}"
-    if BOT_TOKEN else None
-)
+
+def _get_api_url() -> str | None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    return f"https://api.telegram.org/bot{token}" if token else None
+
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+API_URL = _get_api_url()
 
 async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
     try:
@@ -50,17 +56,17 @@ async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
                 chat_id=chat_id,
                 message=(
                     "✅ <b>Auto-Publish Threads Berhasil!</b>\n"
-                    f"Job ID: <code>{job_id}</code>\n"
-                    f"Post: {permalink}"
+                    f"Job ID: <code>{html.escape(str(job_id))}</code>\n"
+                    f"Post: {html.escape(str(permalink))}"
                 ),
             )
         else:
             await send_telegram_message(
                 chat_id=chat_id,
                 message=(
-                    f"ℹ️ <b>Konten {platform.upper()} Disetujui</b>\n"
-                    f"Job ID: <code>{job_id}</code>\n"
-                    f"Auto-publish API untuk {platform.upper()} belum terhubung; silakan gunakan halaman Approval untuk copy caption/gambar."
+                    f"ℹ️ <b>Konten {html.escape(platform.upper())} Disetujui</b>\n"
+                    f"Job ID: <code>{html.escape(str(job_id))}</code>\n"
+                    f"Auto-publish API untuk {html.escape(platform.upper())} belum terhubung; silakan gunakan halaman Approval untuk copy caption/gambar."
                 ),
             )
     except Exception as exc:
@@ -70,12 +76,21 @@ async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
                 chat_id=chat_id,
                 message=(
                     "⚠️ <b>Auto-Publish Gagal</b>\n"
-                    f"Job ID: <code>{job_id}</code>\n"
-                    f"Detail: {detail}"
+                    f"Job ID: <code>{html.escape(str(job_id))}</code>\n"
+                    f"Detail: {html.escape(str(detail))}"
                 ),
             )
         except Exception:
             pass
+
+
+async def _safe_edit_message(chat_id: str, message_id: int | None, text: str) -> None:
+    if message_id is None:
+        return
+    try:
+        await edit_telegram_message(chat_id, message_id, text)
+    except Exception as exc:
+        print(f"[Telegram] Gagal edit pesan ({message_id}): {exc}")
 
 
 async def process_callback(callback: dict):
@@ -92,6 +107,7 @@ async def process_callback(callback: dict):
     message_id = message.get("message_id")
 
     allowed_chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    print(f"[Telegram] Callback diterima: data={callback_data} user={user_id} chat={chat_id}")
 
     # Batasi ke chat pribadi yang sudah dikonfigurasi.
     if chat.get("type") != "private" or chat_id != allowed_chat_id:
@@ -101,6 +117,7 @@ async def process_callback(callback: dict):
         )
         return
 
+    answered = False
     try:
         if callback_data.startswith(("prod_approve:", "prod_reject:")):
             result = await asyncio.to_thread(
@@ -117,14 +134,14 @@ async def process_callback(callback: dict):
                         callback_id,
                         "Produk disetujui! Masuk antrean waiting untuk Copywriter.",
                     )
-                    if message_id is not None:
-                        await edit_telegram_message(
-                            chat_id,
-                            message_id,
-                            f"✅ PRODUK DISETUJUI\n\n"
-                            f"Produk: {product_name}\n"
-                            "Status Produk: waiting → Copywriter & tim AI sedang memproses otomatis...",
-                        )
+                    answered = True
+                    await _safe_edit_message(
+                        chat_id,
+                        message_id,
+                        f"✅ PRODUK DISETUJUI\n\n"
+                        f"Produk: {product_name}\n"
+                        "Status Produk: waiting → Copywriter & tim AI sedang memproses otomatis...",
+                    )
                     asyncio.create_task(
                         asyncio.to_thread(process_waiting_products, 3)
                     )
@@ -134,19 +151,20 @@ async def process_callback(callback: dict):
                         callback_id,
                         "Produk ditolak & datanya dihapus.",
                     )
-                    if message_id is not None:
-                        await edit_telegram_message(
-                            chat_id,
-                            message_id,
-                            f"❌ PRODUK DITOLAK & DIHAPUS\n"
-                            f"Produk: {product_name}\n"
-                            "Data di katalog, tabel produk, dan file gambar terkait telah dihapus.",
-                        )
+                    answered = True
+                    await _safe_edit_message(
+                        chat_id,
+                        message_id,
+                        f"❌ PRODUK DITOLAK & DIHAPUS\n"
+                        f"Produk: {product_name}\n"
+                        "Data di katalog, tabel produk, dan file gambar terkait telah dihapus.",
+                    )
             else:
                 await answer_telegram_callback(
                     callback_id,
                     result.get("message", "Approval produk gagal."),
                 )
+                answered = True
             return
 
         result = await asyncio.to_thread(
@@ -167,15 +185,15 @@ async def process_callback(callback: dict):
                 callback_id,
                 f"Konten {label}."
             )
+            answered = True
 
-            if message_id is not None:
-                await edit_telegram_message(
-                    chat_id,
-                    message_id,
-                    f"📋 SHOPEE AFFILIATE OFFICE\n\n"
-                    f"Status: {label}\n"
-                    f"Job ID: {result.get('job_id')}"
-                )
+            await _safe_edit_message(
+                chat_id,
+                message_id,
+                f"📋 SHOPEE AFFILIATE OFFICE\n\n"
+                f"Status: {label}\n"
+                f"Job ID: {result.get('job_id')}"
+            )
 
             if decision == "approved" and result.get("job_id"):
                 asyncio.create_task(
@@ -189,26 +207,35 @@ async def process_callback(callback: dict):
                 callback_id,
                 result.get("message", "Approval gagal.")
             )
+            answered = True
 
-    except Exception:
-        await answer_telegram_callback(
-            callback_id,
-            "Terjadi kesalahan saat memproses approval."
-        )
+    except Exception as exc:
+        print(f"[Telegram] Error memproses callback {callback_data}: {exc}")
+        traceback.print_exc()
+        if not answered:
+            try:
+                await answer_telegram_callback(
+                    callback_id,
+                    f"Gagal memproses approval: {str(exc)[:120]}"
+                )
+            except Exception:
+                pass
 
 
 async def telegram_polling():
-    if not API_URL:
+    api_url = _get_api_url()
+    if not api_url:
         print("Telegram polling tidak aktif: token belum tersedia.")
         return
 
+    print("[Telegram] Polling callback aktif...")
     offset = 0
 
     async with httpx.AsyncClient(timeout=35) as client:
         while True:
             try:
                 response = await client.get(
-                    f"{API_URL}/getUpdates",
+                    f"{api_url}/getUpdates",
                     params={
                         "offset": offset,
                         "timeout": 25,

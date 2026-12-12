@@ -1,4 +1,5 @@
 
+import html
 import os
 import httpx
 
@@ -143,16 +144,16 @@ def _build_product_approval_payload(
     slot: str | None = None,
 ) -> dict:
     item_id = str(item["id"])
-    name = str(item.get("name") or "Produk Shopee Affiliate")
+    name = html.escape(str(item.get("name") or "Produk Shopee Affiliate"))
     price = item.get("price")
     price_text = f"Rp{int(price):,}".replace(",", ".") if price is not None else "-"
-    rating = item.get("rating") if item.get("rating") is not None else "-"
-    sold = item.get("sold_count") if item.get("sold_count") is not None else "-"
+    rating = html.escape(str(item.get("rating") if item.get("rating") is not None else "-"))
+    sold = html.escape(str(item.get("sold_count") if item.get("sold_count") is not None else "-"))
     commission = item.get("commission")
     comm_text = f"Rp{int(commission):,}".replace(",", ".") if commission is not None else "-"
     extra_badge = " (Komisi Ekstra)" if item.get("extra_commission") else ""
-    slot_label = f"Slot {slot} WIB" if slot else "Rekomendasi Research"
-    url = str(item.get("affiliate_url") or "-")
+    slot_label = html.escape(f"Slot {slot} WIB" if slot else "Rekomendasi Research")
+    url = html.escape(str(item.get("affiliate_url") or "-"))
 
     message = (
         f"🛍️ <b>APPROVAL PRODUK RESEARCH ({slot_label})</b>\n\n"
@@ -384,16 +385,16 @@ def _build_product_approval_payload(
     slot: str | None = None,
 ) -> dict:
     item_id = str(item["id"])
-    name = str(item.get("name") or "Produk Shopee Affiliate")
+    name = html.escape(str(item.get("name") or "Produk Shopee Affiliate"))
     price = item.get("price")
     price_text = f"Rp{int(price):,}".replace(",", ".") if price is not None else "-"
-    rating = item.get("rating") if item.get("rating") is not None else "-"
-    sold = item.get("sold_count") if item.get("sold_count") is not None else "-"
+    rating = html.escape(str(item.get("rating") if item.get("rating") is not None else "-"))
+    sold = html.escape(str(item.get("sold_count") if item.get("sold_count") is not None else "-"))
     commission = item.get("commission")
     comm_text = f"Rp{int(commission):,}".replace(",", ".") if commission is not None else "-"
     extra_badge = " (Komisi Ekstra)" if item.get("extra_commission") else ""
-    slot_label = f"Slot {slot} WIB" if slot else "Rekomendasi Research"
-    url = str(item.get("affiliate_url") or "-")
+    slot_label = html.escape(f"Slot {slot} WIB" if slot else "Rekomendasi Research")
+    url = html.escape(str(item.get("affiliate_url") or "-"))
 
     message = (
         f"🛍️ <b>APPROVAL PRODUK RESEARCH ({slot_label})</b>\n\n"

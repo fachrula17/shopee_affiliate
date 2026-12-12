@@ -11,7 +11,8 @@ from app.agents.task_helpers import (
     mark_task_failed,
     mark_task_running,
 )
-from app.integrations.telegram_handler import _auto_publish_after_approval
+from app.integrations.telegram_handler import _auto_publish_after_approval, process_callback
+from app.integrations.telegram_service import _build_product_approval_payload
 from app.schemas.agent_schema import AgentTaskData
 from app.services.gemini_service import generate_json
 from app.services.orchestrator import get_agent_run_detail, list_agent_runs
@@ -234,6 +235,57 @@ class AgentPipelineTests(unittest.TestCase):
             import os
             os.environ.pop("DAILY_AUTOMATION_SLOTS", None)
             self.assertEqual(get_configured_slots(), ["08:00", "12:00", "16:00", "18:00", "20:00"])
+
+    def test_telegram_product_approval_escapes_html_and_handles_prod_approve(self):
+        payload = _build_product_approval_payload(
+            chat_id="12345",
+            item={
+                "id": str(uuid4()),
+                "name": "Jam Tangan Analog&Digital <Premium>",
+                "price": 150000,
+                "rating": 5.0,
+                "sold_count": 500,
+                "commission": 15000,
+                "extra_commission": True,
+                "affiliate_url": "https://s.shopee.co.id/abc?a=1&b=2",
+            },
+            slot="08:00",
+        )
+        self.assertIn("Analog&amp;Digital &lt;Premium&gt;", payload["text"])
+        self.assertIn("a=1&amp;b=2", payload["text"])
+
+        cat_id = str(uuid4())
+        callback = {
+            "id": "cb_1",
+            "data": f"prod_approve:{cat_id}",
+            "from": {"id": 999},
+            "message": {"chat": {"id": 999, "type": "private"}, "message_id": 55},
+        }
+
+        async def _inline_to_thread(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        with (
+            patch.dict("os.environ", {"TELEGRAM_CHAT_ID": "999", "TELEGRAM_ALLOWED_USER_ID": "999"}),
+            patch("app.integrations.telegram_handler.asyncio.to_thread", side_effect=_inline_to_thread),
+            patch("app.integrations.telegram_handler.process_product_approval", return_value={
+                "success": True,
+                "decision": "approved",
+                "product": {"name": "Jam Tangan"},
+            }) as mock_proc,
+            patch("app.integrations.telegram_handler.answer_telegram_callback", new=AsyncMock()) as mock_ans,
+            patch("app.integrations.telegram_handler.edit_telegram_message", new=AsyncMock(side_effect=RuntimeError("edit err"))),
+            patch("app.integrations.telegram_handler.asyncio.create_task", side_effect=lambda c: c.close()) as mock_task,
+        ):
+            coro = process_callback(callback)
+            try:
+                coro.send(None)
+            except StopIteration:
+                pass
+
+        mock_proc.assert_called_once_with(f"prod_approve:{cat_id}", "999")
+        mock_ans.assert_awaited_once()
+        mock_task.assert_called_once()
 
 
 if __name__ == "__main__":
