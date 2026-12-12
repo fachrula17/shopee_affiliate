@@ -19,18 +19,26 @@ CANVAS_SIZES = {
 
 
 def load_font(size: int, bold: bool = False):
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    bundled_dir = os.path.join(base_dir, "assets", "fonts")
+
     candidates = [
-        "C:/Windows/Fonts/arialbd.ttf" if bold
-        else "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/segoeuib.ttf" if bold
-        else "C:/Windows/Fonts/segoeui.ttf",
+        os.path.join(bundled_dir, "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"),
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf" if bold else "C:/Windows/Fonts/segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
     ]
 
     for path in candidates:
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
 
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def render_design(

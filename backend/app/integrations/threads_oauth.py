@@ -6,7 +6,12 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 import httpx
 
-from app.services.social_account_service import save_social_account
+from app.services.social_account_service import (
+    get_social_access_token,
+    get_social_account_by_id,
+    save_social_account,
+    update_social_account_token,
+)
 
 from fastapi import HTTPException
 
@@ -14,10 +19,29 @@ from app.services.database import db
 
 
 THREADS_AUTHORIZE_URL = "https://threads.net/oauth/authorize"
+THREADS_GRAPH_BASE = "https://graph.threads.net/v1.0"
 THREADS_SCOPES = [
     "threads_basic",
     "threads_content_publish",
 ]
+
+
+def fetch_threads_profile(access_token: str) -> dict:
+    with httpx.Client(timeout=20.0) as client:
+        response = client.get(
+            f"{THREADS_GRAPH_BASE}/me",
+            params={
+                "fields": "id,username,name",
+                "access_token": access_token,
+            },
+        )
+        response.raise_for_status()
+        data = response.json()
+
+    if not data.get("id"):
+        raise ValueError("Profil Threads tidak mengembalikan user ID.")
+
+    return data
 
 
 def create_oauth_state():
@@ -162,11 +186,24 @@ def exchange_threads_code(code: str):
                 + timedelta(seconds=int(expires_in))
             )
 
+            profile_id = str(user_id)
+            account_label = f"Threads account {profile_id}"
+
+            try:
+                profile = fetch_threads_profile(access_token)
+                profile_id = str(profile.get("id") or profile_id)
+                username = profile.get("username")
+                if username:
+                    account_label = f"@{username} ({profile_id})"
+            except Exception:
+                pass
+
             account = save_social_account(
                 platform="threads",
                 access_token=access_token,
-                account_label=f"Threads account {user_id}",
+                account_label=account_label,
                 expires_at=expires_at,
+                external_user_id=profile_id,
             )
 
             return {
@@ -183,4 +220,57 @@ def exchange_threads_code(code: str):
         raise HTTPException(
             status_code=502,
             detail="Respons autentikasi Threads tidak valid."
+        )
+
+
+def refresh_threads_long_lived_token(account_id: str) -> dict:
+    account = get_social_account_by_id(account_id)
+    if account["platform"] != "threads":
+        raise HTTPException(
+            status_code=400,
+            detail="Refresh token saat ini hanya mendukung platform Threads."
+        )
+
+    current_token = get_social_access_token(account_id)
+
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            response = client.get(
+                "https://graph.threads.net/refresh_access_token",
+                params={
+                    "grant_type": "th_refresh_token",
+                    "access_token": current_token,
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+
+        new_token = data.get("access_token")
+        expires_in = data.get("expires_in")
+
+        if not new_token or not expires_in:
+            raise ValueError("Respons refresh token Threads tidak lengkap.")
+
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
+
+        updated_account = update_social_account_token(
+            account_id=account_id,
+            access_token=new_token,
+            expires_at=expires_at,
+        )
+
+        return {
+            "success": True,
+            "account": updated_account,
+        }
+
+    except httpx.HTTPError as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gagal me-refresh token Threads: {str(e)}"
+        )
+    except (ValueError, TypeError) as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Respons refresh token Threads tidak valid: {str(e)}"
         )

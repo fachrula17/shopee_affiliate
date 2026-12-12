@@ -2,8 +2,13 @@
 import json
 from uuid import UUID
 
+from app.agents.task_helpers import (
+    mark_task_done,
+    mark_task_failed,
+    mark_task_running,
+)
 from app.services.database import db
-from app.services.gemini_service import generate_text
+from app.services.gemini_service import generate_json
 
 
 def run_copywriter_agent(run_id: UUID) -> dict:
@@ -15,6 +20,7 @@ def run_copywriter_agent(run_id: UUID) -> dict:
     """
 
     client = db()
+    task_id = None
 
     try:
         # Ambil hasil Research Agent
@@ -53,16 +59,10 @@ def run_copywriter_agent(run_id: UUID) -> dict:
             )
 
         task = copywriter_response.data[0]
+        task_id = task["id"]
 
         # Tandai sedang berjalan
-        client.table("agent_tasks").update({
-            "status": "running"
-        }).eq("id", task["id"]).execute()
-
-        client.table("agent_runs").update({
-            "status": "running",
-            "current_agent": "copywriter"
-        }).eq("id", str(run_id)).execute()
+        mark_task_running(client, run_id, task_id, "copywriter")
 
         prompt = f"""
 Kamu adalah Copywriter Agent untuk konten
@@ -90,6 +90,7 @@ Ketentuan:
   tanpa bukti.
 - Buat CTA yang sopan dan tidak memaksa.
 - Jangan mengarang link affiliate.
+- Khusus platform Threads, gabungkan caption dan CTA agar tetap ringkas (maksimal 480 karakter).
 
 Keluarkan JSON valid dengan struktur:
 
@@ -119,18 +120,16 @@ Jangan mengarang informasi produk.
 Hasil harus berupa JSON valid tanpa markdown.
 """
 
-        result = generate_text(
+        content_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction
         )
 
-        content_data = json.loads(result)
+        if not isinstance(content_data, dict):
+            raise RuntimeError("Output Copywriter Agent harus berupa objek JSON.")
 
         # Simpan hasil Copywriter
-        client.table("agent_tasks").update({
-            "status": "done",
-            "output_data": content_data
-        }).eq("id", task["id"]).execute()
+        mark_task_done(client, task_id, content_data)
 
         return {
             "agent_name": "copywriter",
@@ -139,6 +138,7 @@ Hasil harus berupa JSON valid tanpa markdown.
         }
 
     except Exception as e:
+        mark_task_failed(client, run_id, "copywriter", str(e), task_id=task_id)
         raise RuntimeError(
             f"Copywriter Agent gagal: {str(e)}"
         ) from e

@@ -2,8 +2,13 @@
 import json
 from uuid import UUID
 
+from app.agents.task_helpers import (
+    mark_task_done,
+    mark_task_failed,
+    mark_task_running,
+)
 from app.services.database import db
-from app.services.gemini_service import generate_text
+from app.services.gemini_service import generate_json
 
 
 def run_video_agent(run_id: UUID) -> dict:
@@ -17,6 +22,7 @@ def run_video_agent(run_id: UUID) -> dict:
     """
 
     client = db()
+    video_task_id = None
 
     try:
         response = (
@@ -59,14 +65,8 @@ def run_video_agent(run_id: UUID) -> dict:
         if not video_task:
             raise RuntimeError("Video task tidak ditemukan.")
 
-        client.table("agent_tasks").update({
-            "status": "running"
-        }).eq("id", video_task["id"]).execute()
-
-        client.table("agent_runs").update({
-            "status": "running",
-            "current_agent": "video"
-        }).eq("id", str(run_id)).execute()
+        video_task_id = video_task["id"]
+        mark_task_running(client, run_id, video_task_id, "video")
 
         prompt = f"""
 Kamu adalah Video Agent untuk sistem
@@ -128,17 +128,15 @@ Jangan mengarang informasi produk.
 Keluarkan JSON valid tanpa markdown.
 """
 
-        result = generate_text(
+        video_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction
         )
 
-        video_data = json.loads(result)
+        if not isinstance(video_data, dict):
+            raise RuntimeError("Output Video Agent harus berupa objek JSON.")
 
-        client.table("agent_tasks").update({
-            "status": "done",
-            "output_data": video_data
-        }).eq("id", video_task["id"]).execute()
+        mark_task_done(client, video_task_id, video_data)
 
         return {
             "agent_name": "video",
@@ -147,6 +145,7 @@ Keluarkan JSON valid tanpa markdown.
         }
 
     except Exception as e:
+        mark_task_failed(client, run_id, "video", str(e), task_id=video_task_id)
         raise RuntimeError(
             f"Video Agent gagal: {str(e)}"
         ) from e

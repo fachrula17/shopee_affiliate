@@ -4,8 +4,13 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from app.agents.task_helpers import (
+    mark_task_done,
+    mark_task_failed,
+    mark_task_running,
+)
 from app.services.database import db
-from app.services.gemini_service import generate_text
+from app.services.gemini_service import generate_json
 
 
 def run_research_agent(product_id: UUID) -> dict:
@@ -72,17 +77,13 @@ Jangan mengarang fakta atau spesifikasi.
 Keluarkan JSON yang valid tanpa markdown.
 """
 
-        result = generate_text(
+        research_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction
         )
 
-        try:
-            research_data = json.loads(result)
-        except json.JSONDecodeError as e:
-            raise RuntimeError(
-                "Gemini menghasilkan format JSON yang tidak valid."
-            ) from e
+        if not isinstance(research_data, dict):
+            raise RuntimeError("Output Research Agent harus berupa objek JSON.")
 
         return {
             "agent_name": "research",
@@ -131,33 +132,19 @@ def save_research_result(
         task = task_response.data[0]
 
         # Tandai task sedang berjalan
-        client.table("agent_tasks").update({
-            "status": "running"
-        }).eq("id", task["id"]).execute()
-
-        client.table("agent_runs").update({
-            "status": "running",
-            "current_agent": "research"
-        }).eq("id", str(run_id)).execute()
+        mark_task_running(client, run_id, task["id"], "research")
 
         try:
             # Jalankan Research Agent
             result = run_research_agent(product_id)
 
             # Simpan hasil
-            client.table("agent_tasks").update({
-                "status": "done",
-                "output_data": result["output_data"]
-            }).eq("id", task["id"]).execute()
+            mark_task_done(client, task["id"], result["output_data"])
 
             return result
 
         except Exception as e:
-            client.table("agent_tasks").update({
-                "status": "failed",
-                "error_message": str(e)
-            }).eq("id", task["id"]).execute()
-
+            mark_task_failed(client, run_id, "research", str(e), task_id=task["id"])
             raise
 
     except Exception as e:

@@ -11,6 +11,7 @@ AgentName = Literal[
     "research",
     "copywriter",
     "design",
+    "video",
     "quality",
     "publishing"
 ]

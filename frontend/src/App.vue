@@ -10,6 +10,10 @@ import { RouterView, RouterLink } from 'vue-router'
         Dashboard
       </RouterLink>
 
+      <RouterLink to="/office" class="nav-link" active-class="active">
+        Virtual Office 3D
+      </RouterLink>
+
       <RouterLink to="/approval" class="nav-link" active-class="active">
         Publishing Approval
       </RouterLink>

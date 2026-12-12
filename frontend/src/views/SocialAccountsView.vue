@@ -2,10 +2,17 @@
 <script setup>
 
 import { ref, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+const route = useRoute()
+const router = useRouter()
 
 const api = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 const lastUpdated = ref(null)
 const loading = ref(false)
+const connectingThreads = ref(false)
+const actionAccountId = ref('')
+const notice = ref('')
 const error = ref('')
 const platforms = ref({})
 const accounts = ref([])
@@ -72,7 +79,102 @@ async function viewAccount(account) {
   }
 }
 
-onMounted(loadAccounts)
+async function connectThreads() {
+  connectingThreads.value = true
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const response = await fetch(`${api}/oauth/threads/start`)
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok || !data.authorization_url) {
+      throw new Error(data.detail || 'Gagal memulai otorisasi Threads.')
+    }
+
+    window.location.href = data.authorization_url
+  } catch (err) {
+    error.value = err.message || 'Gagal menghubungkan akun Threads.'
+    connectingThreads.value = false
+  }
+}
+
+async function refreshToken(account) {
+  actionAccountId.value = account.id
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const response = await fetch(`${api}/social-accounts/${account.id}/refresh`, {
+      method: 'POST'
+    })
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Gagal memperbarui token akun.')
+    }
+
+    notice.value = `Token untuk ${account.account_label || account.platform} berhasil diperbarui.`
+    await loadAccounts()
+    if (selectedAccount.value?.id === account.id) {
+      selectedAccount.value = data.account
+    }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    actionAccountId.value = ''
+  }
+}
+
+async function disconnectAccount(account) {
+  if (!confirm(`Putuskan koneksi akun ${account.account_label || account.platform}?`)) {
+    return
+  }
+
+  actionAccountId.value = account.id
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const response = await fetch(`${api}/social-accounts/${account.id}/disconnect`, {
+      method: 'POST'
+    })
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Gagal memutuskan koneksi akun.')
+    }
+
+    notice.value = `Akun ${account.account_label || account.platform} berhasil diputuskan.`
+    await loadAccounts()
+    if (selectedAccount.value?.id === account.id) {
+      selectedAccount.value = data.account
+    }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    actionAccountId.value = ''
+  }
+}
+
+function handleOAuthCallbackQuery() {
+  const oauthStatus = route.query.threads_oauth
+  if (!oauthStatus) return
+
+  if (oauthStatus === 'success') {
+    const accountName = route.query.account || 'Threads'
+    notice.value = `Akun ${accountName} berhasil dihubungkan.`
+  } else if (oauthStatus === 'error') {
+    error.value = String(route.query.message || 'Otorisasi Threads gagal.')
+  }
+
+  router.replace({ query: {} })
+}
+
+onMounted(() => {
+  handleOAuthCallbackQuery()
+  loadAccounts()
+})
 </script>
 
 <template>
@@ -95,6 +197,10 @@ onMounted(loadAccounts)
     <p v-if="lastUpdated" class="last-updated">
         Terakhir diperbarui: {{ lastUpdated }}
     </p>
+
+    <div v-if="notice" class="notice-message">
+      {{ notice }}
+    </div>
 
     <div v-if="error" class="error-message">
       {{ error }}
@@ -140,6 +246,27 @@ onMounted(loadAccounts)
             {{ platforms[platform.id]?.total_accounts ?? 0 }}
           </strong>
         </div>
+
+        <div class="platform-actions">
+          <button
+            v-if="platform.id === 'threads'"
+            class="connect-btn"
+            :disabled="connectingThreads"
+            @click="connectThreads"
+          >
+            {{
+              connectingThreads
+                ? 'Mengarahkan ke Threads...'
+                : platforms.threads?.connected
+                  ? 'Hubungkan Ulang Threads'
+                  : 'Hubungkan Threads'
+            }}
+          </button>
+
+          <span v-else class="coming-soon">
+            OAuth segera hadir
+          </span>
+        </div>
       </article>
     </div>
 
@@ -169,12 +296,32 @@ onMounted(loadAccounts)
             {{ account.connection_status }}
           </span>
 
+          <div class="account-actions">
             <button
-                class="detail-btn"
-                @click="viewAccount(account)"
-                >
-                Detail
+              v-if="account.platform === 'threads' && account.connection_status === 'connected'"
+              class="detail-btn"
+              :disabled="actionAccountId === account.id"
+              @click="refreshToken(account)"
+            >
+              {{ actionAccountId === account.id ? 'Memproses...' : 'Refresh Token' }}
             </button>
+
+            <button
+              v-if="account.connection_status === 'connected'"
+              class="disconnect-btn"
+              :disabled="actionAccountId === account.id"
+              @click="disconnectAccount(account)"
+            >
+              Putuskan
+            </button>
+
+            <button
+              class="detail-btn"
+              @click="viewAccount(account)"
+            >
+              Detail
+            </button>
+          </div>
         </article>
       </div>
     </section>
@@ -380,6 +527,66 @@ onMounted(loadAccounts)
   border-radius: 8px;
   background: #7f1d1d;
   color: white;
+}
+
+.notice-message {
+  padding: 14px;
+  margin-bottom: 18px;
+  border-radius: 8px;
+  background: #14532d;
+  border: 1px solid #22c55e;
+  color: #dcfce7;
+}
+
+.platform-actions {
+  margin-top: 16px;
+}
+
+.connect-btn {
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 8px;
+  background: #2563eb;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.connect-btn:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.connect-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.coming-soon {
+  display: inline-block;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.disconnect-btn {
+  padding: 8px 12px;
+  border: 1px solid #7f1d1d;
+  border-radius: 7px;
+  background: #450a0a;
+  color: #fecaca;
+  cursor: pointer;
+}
+
+.disconnect-btn:disabled,
+.detail-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 @media (max-width: 800px) {

@@ -1,21 +1,28 @@
 import os
 import json
 import asyncio
+from urllib.parse import urlencode
 from uuid import UUID
 
-from app.integrations.telegram_handler import telegram_polling
+from app.integrations.telegram_handler import process_callback, telegram_polling
 from app.integrations.threads_oauth import (
     build_threads_authorization_url,
     verify_oauth_state,
     exchange_threads_code,
+    refresh_threads_long_lived_token,
+)
+from app.integrations.threads_publisher import (
+    publish_threads_job,
+    publish_approved_threads_jobs,
 )
 from google.genai import types
 from google import genai
 from uuid import uuid4
 from datetime import date, datetime, timezone
 from typing import Optional, Literal
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, HttpUrl
 from dotenv import load_dotenv
 from supabase import create_client, Client
@@ -29,7 +36,14 @@ from app.agents.design_agent import run_design_agent
 from app.agents.video_agent import run_video_agent
 from app.agents.quality_agent import run_quality_agent
 from app.agents.publishing_agent import run_publishing_agent
-from app.services.orchestrator import run_sequential_workflow
+from app.services.database import db as get_db_client
+from app.services.gemini_service import get_gemini_model
+from app.services.orchestrator import (
+    get_agent_run_detail,
+    list_agent_runs,
+    run_sequential_workflow,
+    run_sequential_workflow_background,
+)
 from app.integrations.telegram_service import send_telegram_message
 from app.integrations.telegram_service import get_telegram_updates
 from app.integrations.telegram_service import send_approval_message
@@ -37,15 +51,41 @@ from app.integrations.telegram_service import send_test_callback_message
 
 from app.services.social_account_service import (
     get_social_accounts,
-    get_social_account_by_id
+    get_social_account_by_id,
+    disconnect_social_account,
 )
 
 load_dotenv()
-app = FastAPI(title="Shopee Affiliate Automation API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173",
+
+
+def _get_cors_origins() -> list[str]:
+    defaults = [
+        "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:5174",
-        "http://127.0.0.1:5174",], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+        "http://127.0.0.1:5174",
+    ]
+    frontend_url = os.getenv("FRONTEND_URL")
+    if frontend_url:
+        defaults.append(frontend_url.rstrip("/"))
+
+    extra = os.getenv("CORS_ORIGINS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned:
+            defaults.append(cleaned)
+
+    return list(dict.fromkeys(defaults))
+
+
+app = FastAPI(title="Shopee Affiliate Automation API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 telegram_polling_task = None
 
@@ -77,10 +117,10 @@ async def stop_telegram_polling():
         telegram_polling_task = None
 
 def db() -> Client:
-    url, key = os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-    if not url or not key:
-        raise HTTPException(503, "Supabase belum dikonfigurasi. Isi backend/.env.")
-    return create_client(url, key)
+    try:
+        return get_db_client()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 def image_storage():
     """
@@ -137,22 +177,51 @@ def threads_oauth_callback(
     code: Optional[str] = None,
     state: Optional[str] = None,
     error: Optional[str] = None,
+    error_description: Optional[str] = None,
+    response_mode: Optional[str] = None,
 ):
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+    redirect_base = f"{frontend_url}/social-accounts"
+
+    def error_response(status_code: int, message: str):
+        if response_mode == "json":
+            raise HTTPException(status_code=status_code, detail=message)
+        query = urlencode({
+            "threads_oauth": "error",
+            "message": message,
+        })
+        return RedirectResponse(url=f"{redirect_base}?{query}", status_code=302)
+
     if error:
-        raise HTTPException(
-            status_code=400,
-            detail="Otorisasi Threads dibatalkan atau ditolak."
+        return error_response(
+            400,
+            error_description or "Otorisasi Threads dibatalkan atau ditolak.",
         )
 
-    verify_oauth_state(state)
+    try:
+        verify_oauth_state(state)
+    except HTTPException as exc:
+        return error_response(exc.status_code, str(exc.detail))
 
     if not code:
-        raise HTTPException(
-            status_code=400,
-            detail="Authorization code tidak tersedia."
-        )
+        return error_response(400, "Authorization code tidak tersedia.")
 
-    return exchange_threads_code(code)
+    try:
+        result = exchange_threads_code(code)
+    except HTTPException as exc:
+        return error_response(exc.status_code, str(exc.detail))
+    except Exception:
+        return error_response(500, "Gagal menyelesaikan otorisasi Threads.")
+
+    if response_mode == "json":
+        return result
+
+    account_label = (result.get("account") or {}).get("account_label") or "Threads"
+    query = urlencode({
+        "threads_oauth": "success",
+        "account": account_label,
+    })
+    return RedirectResponse(url=f"{redirect_base}?{query}", status_code=302)
 
 @app.post("/agents/runs")
 def start_agent_run(payload: AgentRunCreate):
@@ -291,9 +360,69 @@ def execute_publishing_agent(run_id: UUID):
         )
 
 
-@app.post("/agents/runs/{run_id}/execute")
-def execute_sequential_workflow(run_id: UUID):
+@app.get("/agents/runs")
+def get_runs(limit: int = 20):
     try:
+        runs = list_agent_runs(limit=max(1, min(limit, 50)))
+        return {
+            "success": True,
+            "total": len(runs),
+            "runs": runs,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/agents/runs/{run_id}")
+def get_run_detail(run_id: UUID):
+    try:
+        detail = get_agent_run_detail(run_id)
+        return {
+            "success": True,
+            "data": detail,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/agents/runs/launch")
+def launch_agent_run(
+    payload: AgentRunCreate,
+    background_tasks: BackgroundTasks,
+):
+    try:
+        created = create_agent_run(payload.product_id)
+        run_id = UUID(created["run"]["id"])
+        background_tasks.add_task(run_sequential_workflow_background, run_id)
+
+        return {
+            "success": True,
+            "message": "AI Worker Office mulai memproses produk di background.",
+            "data": created,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/agents/runs/{run_id}/execute")
+def execute_sequential_workflow(
+    run_id: UUID,
+    background_tasks: BackgroundTasks,
+    background: bool = False,
+):
+    try:
+        if background:
+            background_tasks.add_task(run_sequential_workflow_background, run_id)
+            return {
+                "success": True,
+                "message": "Sequential workflow dijalankan di background.",
+                "data": {"run_id": str(run_id), "status": "running"},
+            }
+
         result = run_sequential_workflow(run_id)
 
         return {
@@ -307,6 +436,23 @@ def execute_sequential_workflow(run_id: UUID):
             status_code=500,
             detail=str(e)
         )
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+):
+    expected_secret = os.getenv("TELEGRAM_WEBHOOK_SECRET")
+    if expected_secret and x_telegram_bot_api_secret_token != expected_secret:
+        raise HTTPException(status_code=403, detail="Webhook secret tidak valid.")
+
+    update = await request.json()
+    callback = update.get("callback_query")
+    if callback:
+        await process_callback(callback)
+
+    return {"ok": True}
 
 @app.post("/telegram/test")
 async def test_telegram():
@@ -720,7 +866,7 @@ def test_gemini(payload: GeminiTestIn):
         client = genai.Client(api_key=api_key)
 
         response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.7-flash"),
+            model=get_gemini_model(),
             contents=payload.prompt
         )
 
@@ -1175,7 +1321,7 @@ def generate_content_studio_ai(payload: StudioGenerateIn):
         )
 
         response = gemini.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.7-flash"),
+            model=get_gemini_model(),
             contents=prompt,
             config={
                 "response_mime_type": "application/json"
@@ -1634,6 +1780,81 @@ def social_accounts_status():
             status_code=500,
             detail=f"Gagal mengambil status koneksi: {str(e)}"
         )
+
+class PublishJobIn(BaseModel):
+    account_id: Optional[str] = None
+    allow_retry: bool = False
+
+
+class ProcessThreadsApprovedIn(BaseModel):
+    limit: int = 10
+    account_id: Optional[str] = None
+
+
+@app.post("/publishing/jobs/{job_id}/publish")
+def publish_single_job(
+    job_id: str,
+    payload: Optional[PublishJobIn] = Body(default=None),
+):
+    client = db()
+    job_resp = (
+        client.table("publishing_jobs")
+        .select("id, platform")
+        .eq("id", job_id)
+        .limit(1)
+        .execute()
+    )
+
+    if not job_resp.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Publishing job tidak ditemukan.",
+        )
+
+    platform = job_resp.data[0].get("platform")
+    if platform != "threads":
+        raise HTTPException(
+            status_code=501,
+            detail=f"Publisher otomatis untuk platform {platform} belum tersedia. Saat ini baru Threads yang aktif.",
+        )
+
+    account_id = payload.account_id if payload else None
+    allow_retry = payload.allow_retry if payload else False
+
+    return publish_threads_job(
+        job_id=job_id,
+        account_id=account_id,
+        allow_retry=allow_retry,
+    )
+
+
+@app.post("/publishing/threads/process-approved")
+def process_approved_threads(
+    payload: Optional[ProcessThreadsApprovedIn] = Body(default=None),
+):
+    limit = payload.limit if payload else 10
+    account_id = payload.account_id if payload else None
+
+    return publish_approved_threads_jobs(
+        limit=max(1, min(limit, 50)),
+        account_id=account_id,
+    )
+
+
+@app.post("/social-accounts/{account_id}/refresh")
+def refresh_social_account(account_id: str):
+    return refresh_threads_long_lived_token(account_id)
+
+
+@app.post("/social-accounts/{account_id}/disconnect")
+def disconnect_account(account_id: str):
+    account = disconnect_social_account(account_id)
+    return {
+        "success": True,
+        "message": "Koneksi akun berhasil diputuskan.",
+        "account": account,
+    }
+
 
 @app.get("/social-accounts/{account_id}")
 def social_account_detail(account_id: str):

@@ -1,6 +1,7 @@
 
 <script setup>
 import { ref, computed, onMounted, nextTick } from 'vue'
+import { RouterLink } from 'vue-router'
 
 const api = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
@@ -196,6 +197,19 @@ const imageForm = ref({
   title: '',
   ai_prompt: ''
 })
+
+const socialStatuses = ref({})
+
+async function loadSocialStatuses() {
+  try {
+    const res = await fetch(`${api}/social-accounts/status`)
+    if (!res.ok) return
+    const data = await res.json()
+    socialStatuses.value = data.platforms || {}
+  } catch {
+    // ignore optional status check
+  }
+}
 
 async function load() {
   loading.value = true
@@ -973,6 +987,7 @@ onMounted(() => {
   loadStudio()
   loadSchedules()
   loadImageStudio()
+  loadSocialStatuses()
 })
 </script>
 
@@ -2049,19 +2064,31 @@ onMounted(() => {
 
     <!-- PUBLISHING -->
     <section class="panel">
-      <p class="eyebrow">06 / PUBLISHING</p>
-      <h2>Social channels</h2>
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">06 / PUBLISHING</p>
+          <h2>Social channels</h2>
+        </div>
+
+        <div class="row-actions">
+          <RouterLink to="/social-accounts" class="pill" style="text-decoration:none;">
+            Kelola Akun Sosial
+          </RouterLink>
+          <RouterLink to="/office" class="pill" style="text-decoration:none;">
+            Buka Virtual Office 3D
+          </RouterLink>
+        </div>
+      </div>
 
       <div class="channels">
-        <span>Facebook · Belum terhubung</span>
-        <span>Instagram · Belum terhubung</span>
-        <span>Threads · Belum terhubung</span>
+        <span>Facebook · {{ socialStatuses.facebook?.connected ? 'Terhubung' : 'Belum terhubung' }}</span>
+        <span>Instagram · {{ socialStatuses.instagram?.connected ? 'Terhubung' : 'Belum terhubung' }}</span>
+        <span>Threads · {{ socialStatuses.threads?.connected ? 'Terhubung' : 'Belum terhubung' }}</span>
         <span>X · Belum terhubung</span>
       </div>
 
       <p class="hint">
-        Publikasi otomatis menunggu OAuth, izin aplikasi,
-        dan integrasi API resmi.
+        Kelola koneksi OAuth Threads di halaman Social Accounts dan jalankan AI Worker di Virtual Office 3D.
       </p>
     </section>
 

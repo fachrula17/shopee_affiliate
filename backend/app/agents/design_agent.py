@@ -2,8 +2,13 @@
 import json
 from uuid import UUID
 
+from app.agents.task_helpers import (
+    mark_task_done,
+    mark_task_failed,
+    mark_task_running,
+)
 from app.services.database import db
-from app.services.gemini_service import generate_text
+from app.services.gemini_service import generate_json
 from app.services.image_renderer import render_design
 from app.services.image_storage import upload_image
 
@@ -17,6 +22,7 @@ def run_design_agent(run_id: UUID) -> dict:
     """
 
     client = db()
+    design_task_id = None
 
     try:
         # Ambil data run untuk mendapatkan product_id
@@ -85,14 +91,8 @@ def run_design_agent(run_id: UUID) -> dict:
                 "Design task tidak ditemukan."
             )
 
-        client.table("agent_tasks").update({
-            "status": "running"
-        }).eq("id", design_task["id"]).execute()
-
-        client.table("agent_runs").update({
-            "status": "running",
-            "current_agent": "design"
-        }).eq("id", str(run_id)).execute()
+        design_task_id = design_task["id"]
+        mark_task_running(client, run_id, design_task_id, "design")
 
         research_data = research_task["output_data"] or {}
         copywriter_data = copywriter_task["output_data"] or {}
@@ -173,18 +173,16 @@ Jangan mengarang informasi produk.
 Keluarkan JSON valid tanpa markdown.
 """
 
-        result = generate_text(
+        design_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction
         )
 
-        design_data = json.loads(result)
+        if not isinstance(design_data, dict):
+            raise RuntimeError("Output Design Agent harus berupa objek JSON.")
 
         # Simpan blueprint ke agent_tasks
-        client.table("agent_tasks").update({
-            "status": "done",
-            "output_data": design_data
-        }).eq("id", design_task["id"]).execute()
+        mark_task_done(client, design_task_id, design_data)
 
         # Mapping nama platform dan rasio
         platform_mapping = {
@@ -289,20 +287,7 @@ Keluarkan JSON valid tanpa markdown.
         }
 
     except Exception as e:
-        # Tandai task gagal agar status tidak tertinggal running
-        try:
-            client.table("agent_tasks").update({
-                "status": "failed",
-                "output_data": {
-                    "error": str(e)
-                }
-            }).eq(
-                "run_id", str(run_id)
-            ).eq(
-                "agent_name", "design"
-            ).execute()
-        except Exception:
-            pass
+        mark_task_failed(client, run_id, "design", str(e), task_id=design_task_id)
 
         raise RuntimeError(
             f"Design Agent gagal: {str(e)}"

@@ -8,6 +8,9 @@ const api = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 const jobs = ref([])
 const loading = ref(false)
 const error = ref('')
+const notice = ref('')
+const publishingJobId = ref('')
+const batchPublishing = ref(false)
 
 
 const selectedPlatform = ref('all')
@@ -126,6 +129,88 @@ async function processApproval(job, action) {
   }
 }
 
+const approvedThreadsCount = computed(() => {
+  return jobs.value.filter(
+    j => j.platform === 'threads' && j.status === 'approved'
+  ).length
+})
+
+async function publishThreadsJob(job, allowRetry = false) {
+  const label = allowRetry ? 'mencoba publish ulang' : 'mempublikasikan'
+  if (!confirm(`Yakin ingin ${label} job Threads ini sekarang?`)) {
+    return
+  }
+
+  publishingJobId.value = job.id
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const response = await fetch(`${api}/publishing/jobs/${job.id}/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ allow_retry: allowRetry })
+    })
+
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Gagal mempublikasikan ke Threads.')
+    }
+
+    notice.value = data.permalink
+      ? `Berhasil dipublikasikan ke Threads: ${data.permalink}`
+      : `Berhasil dipublikasikan ke Threads (Post ID: ${data.platform_post_id}).`
+
+    await loadJobs()
+  } catch (err) {
+    error.value = err.message
+    await loadJobs()
+  } finally {
+    publishingJobId.value = ''
+  }
+}
+
+async function publishAllApprovedThreads() {
+  if (!approvedThreadsCount.value || batchPublishing.value) return
+  if (!confirm(`Publish ${approvedThreadsCount.value} job Threads yang sudah disetujui?`)) {
+    return
+  }
+
+  batchPublishing.value = true
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const response = await fetch(`${api}/publishing/threads/process-approved`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ limit: 10 })
+    })
+
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Gagal memproses antrean Threads.')
+    }
+
+    notice.value = `Proses Threads selesai: ${data.published_count} berhasil, ${data.failed_count} gagal.`
+    if (data.failed_count > 0 && data.failed?.[0]?.error) {
+      error.value = `Sebagian gagal: ${data.failed[0].error}`
+    }
+
+    await loadJobs()
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    batchPublishing.value = false
+  }
+}
+
 function formatDate(value) {
   if (!value) return '-'
 
@@ -149,10 +234,29 @@ onMounted(loadJobs)
         </p>
       </div>
 
-      <button class="refresh-btn" @click="loadJobs" :disabled="loading">
-        {{ loading ? 'Memuat...' : '↻ Refresh Data' }}
-      </button>
+      <div class="header-actions">
+        <button
+          v-if="approvedThreadsCount > 0"
+          class="publish-btn"
+          @click="publishAllApprovedThreads"
+          :disabled="batchPublishing || loading"
+        >
+          {{
+            batchPublishing
+              ? 'Mempublikasikan...'
+              : `Publish ${approvedThreadsCount} Threads Approved`
+          }}
+        </button>
+
+        <button class="refresh-btn" @click="loadJobs" :disabled="loading">
+          {{ loading ? 'Memuat...' : '↻ Refresh Data' }}
+        </button>
+      </div>
     </header>
+
+    <div v-if="notice" class="notice-banner">
+      {{ notice }}
+    </div>
 
     <section class="stats">
       <article class="stat-card">
@@ -288,7 +392,14 @@ onMounted(loadJobs)
               <span v-if="job.published_at">
               Published: {{ formatDate(job.published_at) }}
               </span>
+              <span v-if="job.platform_post_id">
+              Post ID: {{ job.platform_post_id }}
+              </span>
           </div>
+
+          <p v-if="job.error_message" class="job-error">
+            Error: {{ job.error_message }}
+          </p>
 
           <div class="job-footer">
             <span class="job-id">ID: {{ job.id }}</span>
@@ -314,6 +425,24 @@ onMounted(loadJobs)
                 ✕ Tolak
               </button>
 
+
+              <button
+                v-if="job.platform === 'threads' && job.status === 'approved'"
+                class="publish-btn"
+                :disabled="publishingJobId === job.id || batchPublishing"
+                @click="publishThreadsJob(job, false)"
+              >
+                {{ publishingJobId === job.id ? 'Publishing...' : 'Publish ke Threads' }}
+              </button>
+
+              <button
+                v-if="job.platform === 'threads' && job.status === 'failed'"
+                class="publish-btn"
+                :disabled="publishingJobId === job.id || batchPublishing"
+                @click="publishThreadsJob(job, true)"
+              >
+                {{ publishingJobId === job.id ? 'Publishing...' : 'Coba Publish Ulang' }}
+              </button>
 
               <button
                 class="copy-btn"
@@ -650,6 +779,52 @@ h2 {
 
 .reject-btn:hover {
   background: #aa3d47;
+}
+
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.publish-btn {
+  padding: 9px 14px;
+  border: none;
+  border-radius: 7px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.publish-btn:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.publish-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.notice-banner {
+  margin-bottom: 20px;
+  padding: 14px 18px;
+  border-radius: 8px;
+  background: #14532d;
+  border: 1px solid #22c55e;
+  color: #dcfce7;
+  font-size: 13px;
+}
+
+.job-error {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: #4b2929;
+  color: #ffb4b4;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 </style>

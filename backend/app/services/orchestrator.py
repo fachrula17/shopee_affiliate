@@ -1,9 +1,11 @@
 import os
-
-from app.integrations.telegram_service import send_approval_message_sync
 from uuid import UUID
 
+from fastapi import HTTPException
+
+from app.integrations.telegram_service import send_approval_message_sync
 from app.services.database import db
+from app.services.image_storage import BUCKET_NAME
 from app.agents.research_agent import save_research_result
 from app.agents.copywriter_agent import run_copywriter_agent
 from app.agents.design_agent import run_design_agent
@@ -193,3 +195,127 @@ def run_sequential_workflow(run_id: UUID) -> dict:
         raise RuntimeError(
             f"Sequential workflow gagal: {str(e)}"
         ) from e
+
+
+def run_sequential_workflow_background(run_id: UUID) -> None:
+    try:
+        run_sequential_workflow(run_id)
+    except Exception as exc:
+        print(f"Background workflow error ({run_id}): {exc}")
+
+
+def list_agent_runs(limit: int = 20) -> list[dict]:
+    client = db()
+    runs_resp = (
+        client.table("agent_runs")
+        .select("*")
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    runs = runs_resp.data or []
+    if not runs:
+        return []
+
+    run_ids = [r["id"] for r in runs]
+    product_ids = list({r["product_id"] for r in runs if r.get("product_id")})
+
+    products_by_id = {}
+    if product_ids:
+        prod_resp = (
+            client.table("products")
+            .select("id, name, category, price, affiliate_url")
+            .in_("id", product_ids)
+            .execute()
+        )
+        products_by_id = {p["id"]: p for p in (prod_resp.data or [])}
+
+    tasks_resp = (
+        client.table("agent_tasks")
+        .select("id, run_id, agent_name, sequence, status, error_message, started_at, completed_at")
+        .in_("run_id", run_ids)
+        .order("sequence")
+        .execute()
+    )
+    tasks_by_run: dict[str, list[dict]] = {}
+    for task in (tasks_resp.data or []):
+        tasks_by_run.setdefault(task["run_id"], []).append(task)
+
+    enriched = []
+    for run in runs:
+        enriched.append({
+            **run,
+            "product": products_by_id.get(run.get("product_id")),
+            "tasks": tasks_by_run.get(run["id"], []),
+        })
+    return enriched
+
+
+def get_agent_run_detail(run_id: UUID) -> dict:
+    client = db()
+
+    run_resp = (
+        client.table("agent_runs")
+        .select("*")
+        .eq("id", str(run_id))
+        .limit(1)
+        .execute()
+    )
+    if not run_resp.data:
+        raise HTTPException(status_code=404, detail="Agent run tidak ditemukan.")
+
+    run = run_resp.data[0]
+
+    product = None
+    if run.get("product_id"):
+        prod_resp = (
+            client.table("products")
+            .select("*")
+            .eq("id", run["product_id"])
+            .limit(1)
+            .execute()
+        )
+        if prod_resp.data:
+            product = prod_resp.data[0]
+
+    tasks_resp = (
+        client.table("agent_tasks")
+        .select("*")
+        .eq("run_id", str(run_id))
+        .order("sequence")
+        .execute()
+    )
+    tasks = tasks_resp.data or []
+
+    assets_resp = (
+        client.table("image_assets")
+        .select("*")
+        .eq("run_id", str(run_id))
+        .execute()
+    )
+    assets = assets_resp.data or []
+    storage = client.storage.from_(BUCKET_NAME)
+    for asset in assets:
+        asset["image_url"] = None
+        if asset.get("image_path"):
+            try:
+                signed = storage.create_signed_url(asset["image_path"], 3600)
+                asset["image_url"] = signed.get("signedURL") or signed.get("signed_url")
+            except Exception:
+                asset["image_url"] = None
+
+    jobs_resp = (
+        client.table("publishing_jobs")
+        .select("*")
+        .eq("run_id", str(run_id))
+        .order("created_at")
+        .execute()
+    )
+
+    return {
+        "run": run,
+        "product": product,
+        "tasks": tasks,
+        "image_assets": assets,
+        "publishing_jobs": jobs_resp.data or [],
+    }

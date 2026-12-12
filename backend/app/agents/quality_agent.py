@@ -2,8 +2,13 @@
 import json
 from uuid import UUID
 
+from app.agents.task_helpers import (
+    mark_task_done,
+    mark_task_failed,
+    mark_task_running,
+)
 from app.services.database import db
-from app.services.gemini_service import generate_text
+from app.services.gemini_service import generate_json
 
 
 def run_quality_agent(run_id: UUID) -> dict:
@@ -16,6 +21,7 @@ def run_quality_agent(run_id: UUID) -> dict:
     """
 
     client = db()
+    quality_task_id = None
 
     try:
         response = (
@@ -66,14 +72,8 @@ def run_quality_agent(run_id: UUID) -> dict:
                 "Quality task tidak ditemukan."
             )
 
-        client.table("agent_tasks").update({
-            "status": "running"
-        }).eq("id", quality_task["id"]).execute()
-
-        client.table("agent_runs").update({
-            "status": "running",
-            "current_agent": "quality"
-        }).eq("id", str(run_id)).execute()
+        quality_task_id = quality_task["id"]
+        mark_task_running(client, run_id, quality_task_id, "quality")
 
         prompt = f"""
 Kamu adalah Quality Assurance Agent.
@@ -123,14 +123,12 @@ Keputusan harus berdasarkan data yang tersedia.
 Keluarkan JSON valid tanpa markdown.
 """
 
-        result = generate_text(
+        quality_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction
         )
 
-        quality_data = json.loads(result)
-
-        if quality_data.get("decision") not in [
+        if not isinstance(quality_data, dict) or quality_data.get("decision") not in [
             "approved",
             "needs_revision"
         ]:
@@ -138,10 +136,7 @@ Keluarkan JSON valid tanpa markdown.
                 "Keputusan Quality Agent tidak valid."
             )
 
-        client.table("agent_tasks").update({
-            "status": "done",
-            "output_data": quality_data
-        }).eq("id", quality_task["id"]).execute()
+        mark_task_done(client, quality_task_id, quality_data)
 
         return {
             "agent_name": "quality",
@@ -150,6 +145,7 @@ Keluarkan JSON valid tanpa markdown.
         }
 
     except Exception as e:
+        mark_task_failed(client, run_id, "quality", str(e), task_id=quality_task_id)
         raise RuntimeError(
             f"Quality Agent gagal: {str(e)}"
         ) from e
