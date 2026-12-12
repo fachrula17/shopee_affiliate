@@ -182,10 +182,14 @@ class AgentPipelineTests(unittest.TestCase):
 
         with (
             patch("app.agents.copywriter_agent.db", return_value=fake_db),
-            patch("app.agents.copywriter_agent.generate_json", return_value=llm_output),
+            patch("app.agents.copywriter_agent.generate_json", return_value=llm_output) as mock_gen_json,
         ):
             res = run_copywriter_agent(run_id)
 
+        sent_prompt = mock_gen_json.call_args.kwargs["prompt"]
+        self.assertIn("PRIA", sent_prompt)
+        self.assertIn("istriku", sent_prompt)
+        self.assertIn("anakku", sent_prompt)
         self.assertEqual(res["status"], "done")
         self.assertEqual(store["products"][0]["status"], "done")
         self.assertIn("https://s.shopee.co.id/w", res["output_data"]["threads"]["cta"])

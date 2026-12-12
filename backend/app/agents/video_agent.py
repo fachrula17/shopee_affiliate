@@ -89,7 +89,7 @@ Buat tepat 5 sampai 6 scene dengan total durasi tepat 30 detik:
 
 Ketentuan:
 - duration_seconds wajib 30 dan jumlah durasi seluruh scenes wajib 30.
-- Gunakan bahasa Indonesia yang natural.
+- Gunakan bahasa Indonesia yang natural dan ikuti sudut pandang persona pria dari Copywriter ("istriku" untuk produk wanita dewasa, "anakku" untuk produk anak perempuan, dan "saya" untuk produk pria/unisex).
 - Gunakan hanya fakta yang tersedia; jangan mengarang spesifikasi, harga, diskon, atau testimoni.
 - Video harus dapat diproduksi dengan gambar, teks, transisi, dan template lokal.
 
