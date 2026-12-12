@@ -14,6 +14,10 @@ import { RouterView, RouterLink } from 'vue-router'
         Virtual Office 3D
       </RouterLink>
 
+      <RouterLink to="/catalog" class="nav-link" active-class="active">
+        Affiliate Catalog
+      </RouterLink>
+
       <RouterLink to="/approval" class="nav-link" active-class="active">
         Publishing Approval
       </RouterLink>

@@ -78,19 +78,17 @@ def run_quality_agent(run_id: UUID) -> dict:
         prompt = f"""
 Kamu adalah Quality Assurance Agent.
 
-Periksa hasil pekerjaan berikut:
+Periksa seluruh hasil pekerjaan terutama hasil Design Agent dan Video Agent serta kesesuaiannya dengan Research dan Copywriter:
 
 {json.dumps(agent_results, ensure_ascii=False)}
 
-Lakukan pemeriksaan:
+Lakukan pemeriksaan ketat:
 
-1. Apakah caption sesuai data riset?
-2. Apakah ada spesifikasi atau manfaat fiktif?
-3. Apakah ada klaim berlebihan?
-4. Apakah desain konsisten dengan informasi produk?
-5. Apakah storyboard mudah diproduksi?
-6. Apakah konten Facebook, Instagram, dan Threads tersedia?
-7. Apakah ada informasi penting yang belum tersedia?
+1. Design Agent: apakah seluruh desain (Facebook, Instagram, Threads) konsisten dengan fakta riset dan tidak memuat klaim/harga fiktif?
+2. Video Agent: apakah storyboard berdurasi 30 detik, punya hook penasaran di awal, dan tidak hard-selling?
+3. Copywriter Agent: apakah copy Threads, Instagram Reels/Story, dan Facebook sudah storytelling soft-selling tanpa memaksa jualan?
+4. Apakah ada spesifikasi, rating, harga, atau manfaat fiktif?
+5. Apakah konten Facebook, Instagram, dan Threads tersedia lengkap?
 
 Jangan menganggap informasi yang tidak tersedia
 sebagai fakta.
@@ -105,6 +103,8 @@ Keluarkan JSON valid:
   "decision": "approved",
   "score": 0,
   "summary": "",
+  "design_check": "",
+  "video_check": "",
   "issues": [],
   "recommendations": [],
   "platform_checks": {{

@@ -40,6 +40,17 @@ def run_design_agent(run_id: UUID) -> dict:
             raise RuntimeError("Agent run tidak ditemukan.")
 
         product_id = run_data.get("product_id")
+        product_image_url = None
+        if product_id:
+            prod_resp = (
+                client.table("products")
+                .select("image_url")
+                .eq("id", product_id)
+                .limit(1)
+                .execute()
+            )
+            if prod_resp.data:
+                product_image_url = prod_resp.data[0].get("image_url")
 
         tasks_response = (
             client.table("agent_tasks")
@@ -252,10 +263,11 @@ Keluarkan JSON valid tanpa markdown.
             # Ambil ID aset yang sudah tersimpan
             asset_id = asset_response.data[0]["id"]
 
-            # Render blueprint menjadi PNG
+            # Render blueprint menjadi PNG (dengan foto produk jika tersedia)
             local_path = render_design(
                 asset_id=UUID(asset_id),
-                design_data=blueprint
+                design_data=blueprint,
+                product_image_url=product_image_url,
             )
 
             # Upload PNG ke Supabase Storage

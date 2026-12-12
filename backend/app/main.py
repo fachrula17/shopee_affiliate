@@ -36,8 +36,21 @@ from app.agents.design_agent import run_design_agent
 from app.agents.video_agent import run_video_agent
 from app.agents.quality_agent import run_quality_agent
 from app.agents.publishing_agent import run_publishing_agent
+from app.services.affiliate_catalog_service import (
+    approve_catalog_product,
+    delete_catalog_item,
+    import_catalog_items,
+    list_catalog_items,
+    parse_shopee_affiliate_csv,
+    reject_catalog_product,
+)
 from app.services.database import db as get_db_client
 from app.services.gemini_service import get_gemini_model
+from app.services.scheduler_service import (
+    daily_automation_loop,
+    run_daily_automation,
+    run_research_approval_slot,
+)
 from app.services.orchestrator import (
     get_agent_run_detail,
     list_agent_runs,
@@ -60,6 +73,7 @@ load_dotenv()
 
 def _get_cors_origins() -> list[str]:
     defaults = [
+        "https://shopeeaffiliatefrontend.vercel.app",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:5174",
@@ -81,19 +95,18 @@ def _get_cors_origins() -> list[str]:
 app = FastAPI(title="Shopee Affiliate Automation API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://shopeeaffiliatefrontend.vercel.app",
-    ],
+    allow_origins=_get_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 telegram_polling_task = None
+daily_scheduler_task = None
 
 @app.on_event("startup")
 async def start_telegram_polling():
-    global telegram_polling_task
+    global telegram_polling_task, daily_scheduler_task
 
     enable_polling = os.getenv(
         "ENABLE_TELEGRAM_POLLING", "true"
@@ -104,9 +117,18 @@ async def start_telegram_polling():
             telegram_polling()
         )
 
+    enable_scheduler = os.getenv(
+        "ENABLE_DAILY_SCHEDULER", "false"
+    ).lower() == "true"
+
+    if enable_scheduler and daily_scheduler_task is None:
+        daily_scheduler_task = asyncio.create_task(
+            daily_automation_loop()
+        )
+
 @app.on_event("shutdown")
 async def stop_telegram_polling():
-    global telegram_polling_task
+    global telegram_polling_task, daily_scheduler_task
 
     if telegram_polling_task is not None:
         telegram_polling_task.cancel()
@@ -117,6 +139,16 @@ async def stop_telegram_polling():
             pass
 
         telegram_polling_task = None
+
+    if daily_scheduler_task is not None:
+        daily_scheduler_task.cancel()
+
+        try:
+            await daily_scheduler_task
+        except asyncio.CancelledError:
+            pass
+
+        daily_scheduler_task = None
 
 def db() -> Client:
     try:
@@ -808,12 +840,46 @@ class ProductIn(BaseModel):
     affiliate_url: HttpUrl
     price: Optional[float] = None
     category: Optional[str] = None
+    image_url: Optional[HttpUrl] = None
+    rating: Optional[float] = None
+    sold_count: Optional[int] = None
+    commission: Optional[float] = None
+    source: str = "manual"
 
 class ProductUpdate(BaseModel):
     name: Optional[str] = None
     affiliate_url: Optional[HttpUrl] = None
     price: Optional[float] = None
     category: Optional[str] = None
+    image_url: Optional[HttpUrl] = None
+    rating: Optional[float] = None
+    sold_count: Optional[int] = None
+    commission: Optional[float] = None
+
+
+class DailyAutomationIn(BaseModel):
+    max_products: int = 3
+    background: bool = True
+
+
+class ResearchSlotIn(BaseModel):
+    slot: str = "manual"
+    max_products: int = 3
+
+
+class CatalogProductIn(BaseModel):
+    name: str
+    affiliate_url: HttpUrl
+    external_item_id: Optional[str] = None
+    shop_name: Optional[str] = None
+    price: Optional[float] = None
+    category: Optional[str] = None
+    image_url: Optional[HttpUrl] = None
+    rating: Optional[float] = None
+    sold_count: Optional[int] = None
+    commission: Optional[float] = None
+    commission_rate: Optional[float] = None
+    extra_commission: bool = False
 
 class GenerateIn(BaseModel):
     product_id: str
@@ -896,6 +962,120 @@ def create_product(payload: ProductIn):
     row = payload.model_dump(mode="json")
     result = db().table("products").insert(row).execute()
     return result.data[0] if result.data else {}
+
+
+@app.post("/products/import")
+def import_products(items: list[ProductIn]):
+    if not items:
+        raise HTTPException(400, "Daftar produk kosong.")
+    rows = [item.model_dump(mode="json") for item in items[:50]]
+    result = db().table("products").insert(rows).execute()
+    inserted = result.data or []
+    return {
+        "success": True,
+        "imported": len(inserted),
+        "items": inserted,
+    }
+
+
+@app.post("/automation/run-daily")
+def trigger_daily_automation(
+    background_tasks: BackgroundTasks,
+    payload: Optional[DailyAutomationIn] = Body(default=None),
+    x_cron_secret: Optional[str] = Header(default=None),
+):
+    expected_secret = os.getenv("CRON_SECRET")
+    if expected_secret and x_cron_secret != expected_secret:
+        raise HTTPException(status_code=403, detail="Cron secret tidak valid.")
+
+    max_products = payload.max_products if payload else 3
+    background = payload.background if payload else True
+
+    return run_daily_automation(
+        max_products=max(1, min(max_products, 10)),
+        background=background,
+        background_tasks=background_tasks,
+    )
+
+
+@app.post("/automation/run-research-slot")
+def trigger_research_slot(
+    payload: Optional[ResearchSlotIn] = Body(default=None),
+    x_cron_secret: Optional[str] = Header(default=None),
+):
+    expected_secret = os.getenv("CRON_SECRET")
+    if expected_secret and x_cron_secret != expected_secret:
+        raise HTTPException(status_code=403, detail="Cron secret tidak valid.")
+
+    slot = payload.slot if payload else "manual"
+    max_products = payload.max_products if payload else 3
+
+    return run_research_approval_slot(
+        slot=slot,
+        max_products=max(1, min(max_products, 10)),
+    )
+
+
+@app.get("/affiliate-catalog")
+def get_affiliate_catalog(status: str = "all", limit: int = 100):
+    items = list_catalog_items(status=status, limit=max(1, min(limit, 500)))
+    return {
+        "success": True,
+        "total": len(items),
+        "items": items,
+    }
+
+
+@app.post("/affiliate-catalog/import")
+def import_affiliate_catalog(items: list[CatalogProductIn]):
+    rows = [item.model_dump(mode="json") for item in items]
+    return import_catalog_items(rows)
+
+
+@app.post("/affiliate-catalog/import-csv")
+async def import_affiliate_catalog_csv(file: UploadFile = File(...)):
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Ukuran file CSV maksimal 5 MB.")
+    items = parse_shopee_affiliate_csv(content)
+    return import_catalog_items(items)
+
+
+@app.post("/affiliate-catalog/{catalog_id}/approve")
+def approve_affiliate_catalog_item(
+    catalog_id: str,
+    background_tasks: BackgroundTasks,
+):
+    result = approve_catalog_product(catalog_id)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("message", "Gagal menyetujui produk."))
+
+    run_id = result.get("run_id")
+    if run_id:
+        background_tasks.add_task(run_sequential_workflow_background, UUID(str(run_id)))
+
+    return {
+        "success": True,
+        "message": "Produk disetujui, masuk ke daftar produk, dan AI Worker mulai bekerja.",
+        "data": result,
+    }
+
+
+@app.post("/affiliate-catalog/{catalog_id}/reject")
+def reject_affiliate_catalog_item(catalog_id: str):
+    result = reject_catalog_product(catalog_id)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("message", "Gagal menolak produk."))
+    return {
+        "success": True,
+        "message": "Produk ditolak.",
+        "data": result,
+    }
+
+
+@app.delete("/affiliate-catalog/{catalog_id}")
+def remove_affiliate_catalog_item(catalog_id: str):
+    return delete_catalog_item(catalog_id)
 
 @app.patch("/products/{product_id}")
 def update_product(product_id: str, payload: ProductUpdate):

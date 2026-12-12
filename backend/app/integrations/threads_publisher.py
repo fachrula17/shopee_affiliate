@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import datetime, timezone
 from uuid import UUID
@@ -23,6 +24,18 @@ def format_threads_caption(caption: str) -> str:
     text = (caption or "").strip()
     if len(text) <= MAX_THREADS_TEXT_LENGTH:
         return text
+
+    # Pertahankan URL affiliate di bagian akhir agar tidak terpotong
+    url_match = re.search(r"(https?://\S+)(?!.*https?://)", text)
+    if url_match:
+        url = url_match.group(1)
+        without_url = (text[:url_match.start()] + text[url_match.end():]).strip()
+        reserve = len(url) + 6  # "\n\n" + "...\n\n"
+        if reserve < MAX_THREADS_TEXT_LENGTH:
+            body_limit = MAX_THREADS_TEXT_LENGTH - reserve
+            trimmed_body = without_url[:body_limit].rstrip()
+            return f"{trimmed_body}...\n\n{url}"
+
     return text[: MAX_THREADS_TEXT_LENGTH - 3].rstrip() + "..."
 
 

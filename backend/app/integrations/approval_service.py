@@ -2,7 +2,53 @@
 import os
 from uuid import UUID
 
+from app.services.affiliate_catalog_service import (
+    approve_catalog_product,
+    reject_catalog_product,
+)
 from app.services.database import db
+
+
+def _verify_telegram_user(telegram_user_id: str) -> dict | None:
+    allowed_user_id = os.getenv("TELEGRAM_ALLOWED_USER_ID")
+
+    if not allowed_user_id:
+        return {
+            "success": False,
+            "message": "Approval belum dikonfigurasi.",
+        }
+
+    if str(telegram_user_id) != str(allowed_user_id):
+        return {
+            "success": False,
+            "message": "Akses approval ditolak.",
+        }
+
+    return None
+
+
+def process_product_approval(
+    callback_data: str,
+    telegram_user_id: str,
+) -> dict:
+    auth_error = _verify_telegram_user(telegram_user_id)
+    if auth_error:
+        return auth_error
+
+    try:
+        action, catalog_id = callback_data.split(":", 1)
+        if action not in ("prod_approve", "prod_reject"):
+            raise ValueError("Aksi tidak valid.")
+        catalog_id = str(UUID(catalog_id))
+    except (ValueError, AttributeError):
+        return {
+            "success": False,
+            "message": "Data approval produk tidak valid.",
+        }
+
+    if action == "prod_approve":
+        return approve_catalog_product(catalog_id)
+    return reject_catalog_product(catalog_id)
 
 
 def process_approval(
@@ -11,20 +57,9 @@ def process_approval(
     telegram_username: str | None = None
 ) -> dict:
 
-    allowed_user_id = os.getenv("TELEGRAM_ALLOWED_USER_ID")
-
-    # 1. Verifikasi identitas Telegram
-    if not allowed_user_id:
-        return {
-            "success": False,
-            "message": "Approval belum dikonfigurasi."
-        }
-
-    if str(telegram_user_id) != str(allowed_user_id):
-        return {
-            "success": False,
-            "message": "Akses approval ditolak."
-        }
+    auth_error = _verify_telegram_user(telegram_user_id)
+    if auth_error:
+        return auth_error
 
     # 2. Validasi callback
     try:

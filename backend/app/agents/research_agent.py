@@ -1,5 +1,6 @@
 
 import json
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -11,6 +12,74 @@ from app.agents.task_helpers import (
 )
 from app.services.database import db
 from app.services.gemini_service import generate_json
+
+
+WIB_TZ = timezone(timedelta(hours=7))
+
+
+def select_daily_recommended_products(
+    limit: int = 3,
+    min_rating: float = 5.0,
+    min_sold_count: int = 101,
+) -> list[dict]:
+    """
+    Memilih maksimal `limit` (default 3) produk rekomendasi harian dari tabel `products`
+    dengan kriteria:
+    - rating >= 5.0 (bintang 5)
+    - sold_count > 100
+    - commission > 0 (memiliki komisi ekstra/affiliate)
+    - belum pernah dijalankan hari ini (Asia/Jakarta)
+    """
+
+    client = db()
+
+    products_resp = (
+        client.table("products")
+        .select("*")
+        .order("commission", desc=True)
+        .execute()
+    )
+    all_products = products_resp.data or []
+
+    now_wib = datetime.now(WIB_TZ)
+    start_of_day_wib = now_wib.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_of_day_utc = start_of_day_wib.astimezone(timezone.utc).isoformat()
+
+    runs_resp = (
+        client.table("agent_runs")
+        .select("product_id, created_at")
+        .gte("created_at", start_of_day_utc)
+        .execute()
+    )
+    already_run_ids = {
+        r.get("product_id")
+        for r in (runs_resp.data or [])
+        if r.get("product_id")
+    }
+
+    qualifying = []
+    for prod in all_products:
+        if prod.get("id") in already_run_ids:
+            continue
+
+        try:
+            rating = float(prod.get("rating")) if prod.get("rating") is not None else 0.0
+            sold = int(prod.get("sold_count")) if prod.get("sold_count") is not None else 0
+            commission = float(prod.get("commission")) if prod.get("commission") is not None else 0.0
+        except (TypeError, ValueError):
+            continue
+
+        if rating >= min_rating and sold >= min_sold_count and commission > 0:
+            qualifying.append(prod)
+
+    qualifying.sort(
+        key=lambda p: (
+            float(p.get("commission") or 0),
+            int(p.get("sold_count") or 0),
+        ),
+        reverse=True,
+    )
+    return qualifying[:limit]
 
 
 def run_research_agent(product_id: UUID) -> dict:

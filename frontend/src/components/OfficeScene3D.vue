@@ -108,9 +108,9 @@ const STATUS_LABELS = {
   idle: 'Standby',
   queued: 'Antre',
   running: 'Bekerja...',
-  done: 'Selesai',
+  done: 'Tidur (Selesai)',
   waiting_approval: 'Menunggu Approval',
-  completed: 'Selesai',
+  completed: 'Tidur (Selesai)',
   failed: 'Gagal',
   rejected: 'Ditolak',
   skipped: 'Dilewati'
@@ -348,6 +348,27 @@ function createWorkstation(def) {
   beacon.position.set(0, 1.88, 0.15)
   group.add(beacon)
 
+  // Sleeping "Zzz" floating bubbles (visible when done/completed)
+  const zzzGroup = new THREE.Group()
+  zzzGroup.position.set(0.18, 1.38, -0.32)
+  zzzGroup.visible = false
+  const zzzMat = new THREE.MeshStandardMaterial({
+    color: 0x93c5fd,
+    emissive: 0x60a5fa,
+    emissiveIntensity: 1.1
+  })
+  const zzzBubbles = []
+  for (let i = 0; i < 3; i++) {
+    const bubble = new THREE.Mesh(
+      new THREE.SphereGeometry(0.045 + i * 0.018, 10, 10),
+      zzzMat
+    )
+    bubble.position.set(i * 0.12, i * 0.18, 0)
+    zzzGroup.add(bubble)
+    zzzBubbles.push(bubble)
+  }
+  group.add(zzzGroup)
+
   scene.add(group)
 
   stationObjects[def.name] = {
@@ -359,6 +380,8 @@ function createWorkstation(def) {
     visorMat,
     beacon,
     beaconMat,
+    zzzGroup,
+    zzzBubbles,
     avatarGroup,
     head,
     leftArm,
@@ -631,49 +654,81 @@ function animate() {
 
     st.ringMat.opacity = isSelected ? 0.85 : status === 'running' ? 0.5 : 0.16
     st.beacon.rotation.y = elapsed * 1.4
+    st.zzzGroup.visible = false
 
     if (status === 'running') {
       activeAgentName = def.name
       const pulse = 0.65 + 0.45 * Math.sin(elapsed * 5.0)
-      st.ledMat.emissiveIntensity = 1.4
+      st.ledMat.emissiveIntensity = 1.5
       st.screenMat.emissiveIntensity = pulse
       st.visorMat.emissiveIntensity = 1.4
-      st.beacon.position.y = 1.9 + Math.sin(elapsed * 4.0) * 0.08
-      st.leftArm.rotation.x = -Math.PI / 3 + Math.sin(elapsed * 14.0) * 0.22
-      st.rightArm.rotation.x = -Math.PI / 3 - Math.sin(elapsed * 14.0) * 0.22
-      st.avatarGroup.position.y = 0.5 + Math.abs(Math.sin(elapsed * 3.0)) * 0.04
-      st.head.rotation.y = Math.sin(elapsed * 2.2) * 0.18
+      st.beacon.position.y = 1.9 + Math.sin(elapsed * 4.5) * 0.09
+      // Active working animation: leaning forward, fast typing, head scanning screen
+      st.avatarGroup.rotation.x = 0.12 + Math.sin(elapsed * 3.5) * 0.04
+      st.avatarGroup.rotation.y = Math.sin(elapsed * 1.8) * 0.12
+      st.avatarGroup.position.set(
+        Math.sin(elapsed * 2.2) * 0.04,
+        0.5 + Math.abs(Math.sin(elapsed * 4.0)) * 0.045,
+        -0.46
+      )
+      st.leftArm.rotation.x = -Math.PI / 2.6 + Math.sin(elapsed * 16.0) * 0.28
+      st.rightArm.rotation.x = -Math.PI / 2.6 - Math.sin(elapsed * 16.0) * 0.28
+      st.head.rotation.x = -0.05 + Math.sin(elapsed * 3.0) * 0.06
+      st.head.rotation.y = Math.sin(elapsed * 2.6) * 0.24
     } else if (status === 'done' || status === 'completed') {
-      st.ledMat.emissiveIntensity = 0.9
-      st.screenMat.emissiveIntensity = 0.65
-      st.visorMat.emissiveIntensity = 0.9
-      st.beacon.position.y = 1.88
-      st.leftArm.rotation.x = -Math.PI / 3
-      st.rightArm.rotation.x = -Math.PI / 3
-      st.avatarGroup.position.y = 0.5 + Math.sin(elapsed * 1.8) * 0.02
-      st.head.rotation.y = 0
+      // Sleeping animation: slump forward resting on desk with gentle breathing + Zzz bubbles
+      const breath = Math.sin(elapsed * 1.6 + def.pos[0])
+      st.ledMat.emissiveIntensity = 0.45
+      st.screenMat.emissiveIntensity = 0.22
+      st.visorMat.emissiveIntensity = 0.08
+      st.beacon.position.y = 1.86
+      st.avatarGroup.position.set(0, 0.46 + breath * 0.015, -0.36)
+      st.avatarGroup.rotation.x = 0.58 + breath * 0.03
+      st.avatarGroup.rotation.y = 0.08
+      st.leftArm.rotation.x = -Math.PI / 2.1
+      st.rightArm.rotation.x = -Math.PI / 2.1
+      st.head.rotation.x = 0.45 + breath * 0.04
+      st.head.rotation.y = 0.18
+      st.zzzGroup.visible = true
+      st.zzzBubbles.forEach((b, idx) => {
+        const phase = (elapsed * 0.9 + idx * 0.33) % 1
+        b.position.y = phase * 0.55
+        b.position.x = idx * 0.1 + Math.sin(elapsed * 2 + idx) * 0.04
+        b.scale.setScalar(0.75 + phase * 0.55)
+      })
     } else if (status === 'waiting_approval') {
       st.ledMat.emissiveIntensity = 1.1 + 0.4 * Math.sin(elapsed * 4.0)
       st.screenMat.emissiveIntensity = 0.8
+      st.visorMat.emissiveIntensity = 1.0
       st.beacon.position.y = 1.95 + Math.sin(elapsed * 3.0) * 0.1
-      st.avatarGroup.position.y = 0.52
-      st.head.rotation.y = Math.sin(elapsed * 1.5) * 0.25
+      st.avatarGroup.position.set(0, 0.52, -0.52)
+      st.avatarGroup.rotation.x = 0
+      st.avatarGroup.rotation.y = Math.sin(elapsed * 1.4) * 0.2
+      st.leftArm.rotation.x = -Math.PI / 3
+      st.rightArm.rotation.x = -Math.PI / 3
+      st.head.rotation.x = 0
+      st.head.rotation.y = Math.sin(elapsed * 1.8) * 0.28
     } else if (status === 'failed' || status === 'rejected') {
       st.ledMat.emissiveIntensity = 1.2
       st.screenMat.emissiveIntensity = 0.9
       st.beacon.position.y = 1.82
-      st.avatarGroup.position.y = 0.47
+      st.avatarGroup.position.set(0, 0.47, -0.52)
+      st.avatarGroup.rotation.x = 0.15
+      st.avatarGroup.rotation.y = 0
       st.head.rotation.x = 0.25
     } else {
+      // Idle / queued subtle breathing & looking around
       st.ledMat.emissiveIntensity = 0.35
       st.screenMat.emissiveIntensity = 0.25
-      st.visorMat.emissiveIntensity = 0.4
+      st.visorMat.emissiveIntensity = 0.45
       st.beacon.position.y = 1.85 + Math.sin(elapsed * 1.2 + def.pos[0]) * 0.03
       st.leftArm.rotation.x = -Math.PI / 3.4
       st.rightArm.rotation.x = -Math.PI / 3.4
-      st.avatarGroup.position.y = 0.5
+      st.avatarGroup.position.set(0, 0.5 + Math.sin(elapsed * 1.5 + def.pos[2]) * 0.015, -0.52)
+      st.avatarGroup.rotation.x = 0
+      st.avatarGroup.rotation.y = Math.sin(elapsed * 0.6 + def.pos[0]) * 0.08
       st.head.rotation.x = 0
-      st.head.rotation.y = 0
+      st.head.rotation.y = Math.sin(elapsed * 0.8 + def.pos[0]) * 0.14
     }
   }
 
@@ -761,7 +816,9 @@ onBeforeUnmount(() => {
       >
         <span class="badge-dot"></span>
         <span class="badge-name">{{ info.label }}</span>
-        <span class="badge-status">{{ STATUS_LABELS[info.status] || info.status }}</span>
+        <span class="badge-status">
+          {{ info.status === 'done' || info.status === 'completed' ? '💤 Tidur (Selesai)' : (STATUS_LABELS[info.status] || info.status) }}
+        </span>
       </button>
     </div>
 

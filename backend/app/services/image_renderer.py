@@ -1,9 +1,11 @@
 
 import os
 import textwrap
+from io import BytesIO
 from uuid import UUID
 
-from PIL import Image, ImageDraw, ImageFont
+import httpx
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 if os.getenv("VERCEL"):
@@ -41,9 +43,24 @@ def load_font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
+def _download_product_photo(image_url: str | None) -> Image.Image | None:
+    if not image_url or not str(image_url).startswith(("http://", "https://")):
+        return None
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            resp = client.get(str(image_url))
+            resp.raise_for_status()
+            if len(resp.content) > 10 * 1024 * 1024:
+                return None
+            return Image.open(BytesIO(resp.content)).convert("RGB")
+    except Exception:
+        return None
+
+
 def render_design(
     asset_id: UUID,
     design_data: dict,
+    product_image_url: str | None = None,
 ) -> str:
     """
     Mengubah blueprint Design Agent menjadi gambar PNG.
@@ -101,29 +118,54 @@ def render_design(
 
     photo_left = margin + 60
     photo_right = width - margin - 60
+    photo_w = photo_right - photo_left
+    photo_h = photo_bottom - photo_top
 
-    draw.rounded_rectangle(
-        (
-            photo_left,
-            photo_top,
-            photo_right,
-            photo_bottom
-        ),
-        radius=30,
-        fill="#FFFFFF",
-        outline="#D1D5DB",
-        width=4
-    )
+    product_photo = _download_product_photo(product_image_url)
 
-    placeholder_font = load_font(34)
+    if product_photo is not None:
+        fitted = ImageOps.fit(
+            product_photo,
+            (photo_w, photo_h),
+            method=Image.Resampling.LANCZOS,
+        )
+        mask = Image.new("L", (photo_w, photo_h), 0)
+        mask_draw = ImageDraw.Draw(mask)
+        mask_draw.rounded_rectangle(
+            (0, 0, photo_w, photo_h),
+            radius=30,
+            fill=255,
+        )
+        image.paste(fitted, (photo_left, photo_top), mask)
+        draw.rounded_rectangle(
+            (photo_left, photo_top, photo_right, photo_bottom),
+            radius=30,
+            outline="#D1D5DB",
+            width=4,
+        )
+    else:
+        draw.rounded_rectangle(
+            (
+                photo_left,
+                photo_top,
+                photo_right,
+                photo_bottom
+            ),
+            radius=30,
+            fill="#FFFFFF",
+            outline="#D1D5DB",
+            width=4
+        )
 
-    draw.text(
-        (width // 2, (photo_top + photo_bottom) // 2),
-        "AREA FOTO PRODUK",
-        fill="#6B7280",
-        font=placeholder_font,
-        anchor="mm"
-    )
+        placeholder_font = load_font(34)
+
+        draw.text(
+            (width // 2, (photo_top + photo_bottom) // 2),
+            "AREA FOTO PRODUK",
+            fill="#6B7280",
+            font=placeholder_font,
+            anchor="mm"
+        )
 
     # Headline
     headline = str(

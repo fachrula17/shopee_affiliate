@@ -11,6 +11,32 @@ from app.services.database import db
 from app.services.gemini_service import generate_json
 
 
+def _ensure_affiliate_link_in_content(
+    content_data: dict,
+    affiliate_url: str | None,
+) -> dict:
+    if not affiliate_url:
+        return content_data
+
+    platforms = ["threads", "instagram_reels", "instagram_story", "instagram", "facebook"]
+    for plat in platforms:
+        block = content_data.get(plat)
+        if not isinstance(block, dict):
+            continue
+
+        caption = str(block.get("caption") or "").strip()
+        cta = str(block.get("cta") or "").strip()
+        combined = f"{caption}\n{cta}"
+
+        if affiliate_url not in combined:
+            if cta:
+                block["cta"] = f"{cta}\n{affiliate_url}"
+            else:
+                block["cta"] = f"Kalau penasaran detailnya, cek di sini ya: {affiliate_url}"
+
+    return content_data
+
+
 def run_copywriter_agent(run_id: UUID) -> dict:
     """
     Copywriter Agent:
@@ -64,38 +90,68 @@ def run_copywriter_agent(run_id: UUID) -> dict:
         # Tandai sedang berjalan
         mark_task_running(client, run_id, task_id, "copywriter")
 
+        # Ambil affiliate_url langsung dari produk agar selalu tercantum akurat
+        affiliate_url = None
+        run_resp = (
+            client.table("agent_runs")
+            .select("product_id")
+            .eq("id", str(run_id))
+            .limit(1)
+            .execute()
+        )
+        if run_resp.data and run_resp.data[0].get("product_id"):
+            prod_resp = (
+                client.table("products")
+                .select("affiliate_url, price, rating, sold_count")
+                .eq("id", run_resp.data[0]["product_id"])
+                .limit(1)
+                .execute()
+            )
+            if prod_resp.data:
+                affiliate_url = prod_resp.data[0].get("affiliate_url")
+
         prompt = f"""
-Kamu adalah Copywriter Agent untuk konten
-Shopee Affiliate.
+Kamu adalah Copywriter Agent spesialis storytelling nyata (real life story) & soft-selling untuk konten Shopee Affiliate.
 
 Gunakan hasil riset produk berikut:
 
 {json.dumps(research_data, ensure_ascii=False)}
 
-Buat konten untuk tiga platform:
+LINK AFFILIATE RESMI PRODUK (WAJIB DICANTUMKAN PERSIS APA ADANYA DI SETIAP POSTINGAN):
+{affiliate_url or "(gunakan link produk yang tersedia)"}
 
-1. Facebook
-2. Instagram
-3. Threads
+Tugas:
+Buat konten storytelling yang TERLIHAT REAL seperti pengalaman nyata sehari-hari (bukan tulisan iklan/robot) dengan konsep SOFT SELLING MAKSIMAL agar calon customer penasaran terlebih dahulu.
 
-Ketentuan:
-- Gunakan bahasa Indonesia yang natural.
-- Buat tulisan menarik tetapi tidak berlebihan.
-- Gunakan hanya fakta yang tersedia dalam riset.
-- Jangan mengarang spesifikasi atau manfaat.
-- Jangan menjanjikan hasil tertentu.
-- Jangan membuat klaim kesehatan.
-- Jangan menyebut harga pasti jika tidak tersedia.
-- Hindari klaim seperti termurah, terbaik, atau nomor satu
-  tanpa bukti.
-- Buat CTA yang sopan dan tidak memaksa.
-- Jangan mengarang link affiliate.
-- Khusus platform Threads, gabungkan caption dan CTA agar tetap ringkas (maksimal 480 karakter).
+Platform yang wajib dibuat:
+1. Threads (`threads`) — terasa seperti curhatan/sharing santai di timeline, pendek & bikin penasaran, gabungan caption+cta+link maksimal 460 karakter.
+2. Instagram Reels (`instagram_reels`) — caption storytelling realistis dengan hook masalah/kejadian nyata yang relate.
+3. Instagram Story (`instagram_story`) — teks singkat 2-3 baris terasa personal untuk slide story + ajakan halus cek link.
+4. Instagram Ringkas (`instagram`) — versi utama untuk publishing feed/story.
+5. Facebook (`facebook`) — cerita ringan sehari-hari yang natural, seperti berbagi pengalaman ke teman.
+6. Brief Video (`video_brief`) — panduan hook 3 detik pertama, sudut cerita real, dan soft CTA untuk Video Agent.
+
+Aturan Penulisan Wajib:
+- Tulis dengan gaya orang Indonesia bercerita santai (contoh nuansa: cerita kejadian kecil sehari-hari, rasa kaget/lega setelah pakai, atau kebiasaan harian yang relatable).
+- HINDARI bahasa iklan kaku seperti: "Hai guys!", "Wajib punya!", "Promo gila!", "Termurah!", "Checkout sekarang!".
+- Buat calon customer penasaran dulu di awal cerita sebelum membahas produknya.
+- WAJIB cantumkan link affiliate persis di dalam `cta` (atau `caption`) untuk SEMUA platform (`threads`, `instagram_reels`, `instagram_story`, `instagram`, `facebook`). Jangan ubah atau memendekkan URL-nya.
+- Gunakan hanya fakta dari riset; jangan mengarang spesifikasi, manfaat, atau klaim kesehatan.
 
 Keluarkan JSON valid dengan struktur:
 
 {{
-  "facebook": {{
+  "threads": {{
+    "title": "",
+    "caption": "",
+    "cta": ""
+  }},
+  "instagram_reels": {{
+    "title": "",
+    "caption": "",
+    "cta": ""
+  }},
+  "instagram_story": {{
     "title": "",
     "caption": "",
     "cta": ""
@@ -105,18 +161,26 @@ Keluarkan JSON valid dengan struktur:
     "caption": "",
     "cta": ""
   }},
-  "threads": {{
+  "facebook": {{
     "title": "",
     "caption": "",
     "cta": ""
+  }},
+  "video_brief": {{
+    "hook_3s": "",
+    "story_angle": "",
+    "curiosity_gap": "",
+    "soft_cta": "",
+    "mood": ""
   }},
   "hashtags": []
 }}
 """
 
         system_instruction = """
-Kamu adalah copywriter profesional yang jujur.
-Jangan mengarang informasi produk.
+Kamu adalah penulis cerita sosial media yang natural, jujur, dan sangat halus dalam soft selling.
+Pembaca harus merasa membaca pengalaman nyata seseorang, bukan iklan.
+Jangan lupa mencantumkan link affiliate resmi apa adanya.
 Hasil harus berupa JSON valid tanpa markdown.
 """
 
@@ -127,6 +191,8 @@ Hasil harus berupa JSON valid tanpa markdown.
 
         if not isinstance(content_data, dict):
             raise RuntimeError("Output Copywriter Agent harus berupa objek JSON.")
+
+        content_data = _ensure_affiliate_link_in_content(content_data, affiliate_url)
 
         # Simpan hasil Copywriter
         mark_task_done(client, task_id, content_data)

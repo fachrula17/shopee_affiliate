@@ -119,6 +119,11 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         for platform in platforms:
             content = copywriter_data.get(platform)
+            if not content and platform == "instagram":
+                content = (
+                    copywriter_data.get("instagram_story")
+                    or copywriter_data.get("instagram_reels")
+                )
 
             if not content:
                 raise RuntimeError(

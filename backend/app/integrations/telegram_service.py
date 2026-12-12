@@ -134,6 +134,88 @@ async def send_approval_message(
         return result
 
 
+def _build_product_approval_payload(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    item_id = str(item["id"])
+    name = str(item.get("name") or "Produk Shopee Affiliate")
+    price = item.get("price")
+    price_text = f"Rp{int(price):,}".replace(",", ".") if price is not None else "-"
+    rating = item.get("rating") if item.get("rating") is not None else "-"
+    sold = item.get("sold_count") if item.get("sold_count") is not None else "-"
+    commission = item.get("commission")
+    comm_text = f"Rp{int(commission):,}".replace(",", ".") if commission is not None else "-"
+    extra_badge = " (Komisi Ekstra)" if item.get("extra_commission") else ""
+    slot_label = f"Slot {slot} WIB" if slot else "Rekomendasi Research"
+    url = str(item.get("affiliate_url") or "-")
+
+    message = (
+        f"🛍️ <b>APPROVAL PRODUK RESEARCH ({slot_label})</b>\n\n"
+        f"<b>Produk:</b> {name}\n"
+        f"<b>Harga:</b> {price_text}\n"
+        f"<b>Rating:</b> ⭐ {rating} | <b>Terjual:</b> {sold}\n"
+        f"<b>Komisi:</b> {comm_text}{extra_badge}\n"
+        f"<b>Link:</b> {url}\n\n"
+        "Setujui produk ini agar Copywriter &amp; tim AI mulai bekerja?"
+    )
+
+    return {
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "inline_keyboard": [[
+                {
+                    "text": "✅ APPROVE PRODUK",
+                    "callback_data": f"prod_approve:{item_id}",
+                },
+                {
+                    "text": "❌ REJECT PRODUK",
+                    "callback_data": f"prod_reject:{item_id}",
+                },
+            ]]
+        },
+    }
+
+
+def send_product_approval_message_sync(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    if not TELEGRAM_API_URL:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi.")
+
+    payload = _build_product_approval_payload(chat_id=chat_id, item=item, slot=slot)
+    with httpx.Client(timeout=20) as client:
+        response = client.post(f"{TELEGRAM_API_URL}/sendMessage", json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError("Gagal mengirim pesan approval produk Telegram.")
+        return result
+
+
+async def send_product_approval_message(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    if not TELEGRAM_API_URL:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi.")
+
+    payload = _build_product_approval_payload(chat_id=chat_id, item=item, slot=slot)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(f"{TELEGRAM_API_URL}/sendMessage", json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError("Gagal mengirim pesan approval produk Telegram.")
+        return result
+
+
 async def answer_telegram_callback(
     callback_query_id: str,
     text: str
@@ -287,4 +369,86 @@ def send_approval_message_sync(
                 "Gagal mengirim pesan approval Telegram."
             )
 
+        return result
+
+
+def _build_product_approval_payload(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    item_id = str(item["id"])
+    name = str(item.get("name") or "Produk Shopee Affiliate")
+    price = item.get("price")
+    price_text = f"Rp{int(price):,}".replace(",", ".") if price is not None else "-"
+    rating = item.get("rating") if item.get("rating") is not None else "-"
+    sold = item.get("sold_count") if item.get("sold_count") is not None else "-"
+    commission = item.get("commission")
+    comm_text = f"Rp{int(commission):,}".replace(",", ".") if commission is not None else "-"
+    extra_badge = " (Komisi Ekstra)" if item.get("extra_commission") else ""
+    slot_label = f"Slot {slot} WIB" if slot else "Rekomendasi Research"
+    url = str(item.get("affiliate_url") or "-")
+
+    message = (
+        f"🛍️ <b>APPROVAL PRODUK RESEARCH ({slot_label})</b>\n\n"
+        f"<b>Produk:</b> {name}\n"
+        f"<b>Harga:</b> {price_text}\n"
+        f"<b>Rating:</b> ⭐ {rating} | <b>Terjual:</b> {sold}\n"
+        f"<b>Komisi:</b> {comm_text}{extra_badge}\n"
+        f"<b>Link:</b> {url}\n\n"
+        "Setujui produk ini agar Copywriter &amp; tim AI mulai bekerja?"
+    )
+
+    return {
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "inline_keyboard": [[
+                {
+                    "text": "✅ APPROVE PRODUK",
+                    "callback_data": f"prod_approve:{item_id}",
+                },
+                {
+                    "text": "❌ REJECT PRODUK",
+                    "callback_data": f"prod_reject:{item_id}",
+                },
+            ]]
+        },
+    }
+
+
+def send_product_approval_message_sync(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    if not TELEGRAM_API_URL:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi.")
+
+    payload = _build_product_approval_payload(chat_id=chat_id, item=item, slot=slot)
+    with httpx.Client(timeout=20) as client:
+        response = client.post(f"{TELEGRAM_API_URL}/sendMessage", json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError("Gagal mengirim pesan approval produk Telegram.")
+        return result
+
+
+async def send_product_approval_message(
+    chat_id: str,
+    item: dict,
+    slot: str | None = None,
+) -> dict:
+    if not TELEGRAM_API_URL:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi.")
+
+    payload = _build_product_approval_payload(chat_id=chat_id, item=item, slot=slot)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(f"{TELEGRAM_API_URL}/sendMessage", json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError("Gagal mengirim pesan approval produk Telegram.")
         return result

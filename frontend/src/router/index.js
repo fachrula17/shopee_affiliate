@@ -13,6 +13,11 @@ const routes = [
     component: () => import('../views/VirtualOfficeView.vue')
   },
   {
+    path: '/catalog',
+    name: 'catalog',
+    component: () => import('../views/CatalogImportView.vue')
+  },
+  {
     path: '/approval',
     name: 'approval',
     component: () => import('../views/PublishingApprovalView.vue')

@@ -69,46 +69,44 @@ def run_video_agent(run_id: UUID) -> dict:
         mark_task_running(client, run_id, video_task_id, "video")
 
         prompt = f"""
-Kamu adalah Video Agent untuk sistem
-Shopee Affiliate Content Assistant.
+Kamu adalah Video Agent untuk sistem Shopee Affiliate Content Assistant.
 
 HASIL RESEARCH:
 {json.dumps(agent_results["research"], ensure_ascii=False)}
 
-HASIL COPYWRITER:
+HASIL COPYWRITER (termasuk video_brief soft-selling):
 {json.dumps(agent_results["copywriter"], ensure_ascii=False)}
 
 HASIL DESIGN:
 {json.dumps(agent_results["design"], ensure_ascii=False)}
 
-Buat storyboard video promosi produk berdurasi
-20 sampai 30 detik.
+Buat 1 storyboard video promosi vertikal (9:16) berdurasi TEPAT 30 detik yang memancing rasa penasaran calon customer terlebih dahulu (storytelling & soft-selling, bukan langsung jualan).
 
-Buat 4 sampai 6 scene.
+Buat tepat 5 sampai 6 scene dengan total durasi tepat 30 detik:
+- Scene 1 (3-4 detik): Hook penasaran / masalah relatable tanpa langsung menyebut jualan.
+- Scene 2-4: Storytelling ringan dan detail visual produk berdasarkan fakta terverifikasi.
+- Scene 5-6: Soft CTA yang mengajak penonton cek detail produk jika penasaran.
 
 Ketentuan:
-- Gunakan bahasa Indonesia.
-- Gunakan hanya fakta yang tersedia.
-- Jangan membuat klaim produk yang tidak terbukti.
-- Jangan membuat harga atau diskon fiktif.
-- Jangan mengarang testimoni.
-- Setiap scene memiliki teks singkat.
-- Video harus dapat dibuat menggunakan gambar,
-  teks, transisi, dan template lokal.
-- Jangan memerlukan AI video berbayar.
+- duration_seconds wajib 30 dan jumlah durasi seluruh scenes wajib 30.
+- Gunakan bahasa Indonesia yang natural.
+- Gunakan hanya fakta yang tersedia; jangan mengarang spesifikasi, harga, diskon, atau testimoni.
+- Video harus dapat diproduksi dengan gambar, teks, transisi, dan template lokal.
 
 Keluarkan JSON valid:
 
 {{
   "video_title": "",
-  "duration_seconds": 25,
+  "duration_seconds": 30,
   "aspect_ratio": "9:16",
+  "hook_opening": "",
   "scenes": [
     {{
       "scene_number": 1,
       "duration_seconds": 5,
       "visual_description": "",
       "text_overlay": "",
+      "voiceover_or_subtitle": "",
       "transition": ""
     }}
   ],

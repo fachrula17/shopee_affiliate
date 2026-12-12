@@ -2,13 +2,22 @@
 import asyncio
 import os
 
+from uuid import UUID
+
 import httpx
 
-from app.integrations.approval_service import process_approval
+from app.integrations.approval_service import (
+    process_approval,
+    process_product_approval,
+)
 from app.integrations.telegram_service import (
     answer_telegram_callback,
     edit_telegram_message,
+    send_telegram_message,
 )
+from app.integrations.threads_publisher import publish_threads_job
+from app.services.database import db
+from app.services.orchestrator import run_sequential_workflow_background
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
@@ -16,6 +25,58 @@ API_URL = (
     f"https://api.telegram.org/bot{BOT_TOKEN}"
     if BOT_TOKEN else None
 )
+
+async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
+    try:
+        def _get_platform():
+            resp = (
+                db()
+                .table("publishing_jobs")
+                .select("platform")
+                .eq("id", job_id)
+                .limit(1)
+                .execute()
+            )
+            return resp.data[0].get("platform") if resp.data else None
+
+        platform = await asyncio.to_thread(_get_platform)
+        if not platform:
+            return
+
+        if platform == "threads":
+            pub_result = await asyncio.to_thread(publish_threads_job, job_id)
+            permalink = pub_result.get("permalink") or pub_result.get("platform_post_id")
+            await send_telegram_message(
+                chat_id=chat_id,
+                message=(
+                    "✅ <b>Auto-Publish Threads Berhasil!</b>\n"
+                    f"Job ID: <code>{job_id}</code>\n"
+                    f"Post: {permalink}"
+                ),
+            )
+        else:
+            await send_telegram_message(
+                chat_id=chat_id,
+                message=(
+                    f"ℹ️ <b>Konten {platform.upper()} Disetujui</b>\n"
+                    f"Job ID: <code>{job_id}</code>\n"
+                    f"Auto-publish API untuk {platform.upper()} belum terhubung; silakan gunakan halaman Approval untuk copy caption/gambar."
+                ),
+            )
+    except Exception as exc:
+        detail = getattr(exc, "detail", None) or str(exc)
+        try:
+            await send_telegram_message(
+                chat_id=chat_id,
+                message=(
+                    "⚠️ <b>Auto-Publish Gagal</b>\n"
+                    f"Job ID: <code>{job_id}</code>\n"
+                    f"Detail: {detail}"
+                ),
+            )
+        except Exception:
+            pass
+
 
 async def process_callback(callback: dict):
     callback_id = callback.get("id")
@@ -41,6 +102,56 @@ async def process_callback(callback: dict):
         return
 
     try:
+        if callback_data.startswith(("prod_approve:", "prod_reject:")):
+            result = await asyncio.to_thread(
+                process_product_approval,
+                callback_data,
+                user_id,
+            )
+
+            if result.get("success"):
+                decision = result.get("decision", "")
+                if decision == "approved":
+                    product_name = (result.get("product") or {}).get("name", "Produk")
+                    run_id = result.get("run_id")
+                    await answer_telegram_callback(
+                        callback_id,
+                        "Produk disetujui! AI Worker mulai bekerja.",
+                    )
+                    if message_id is not None:
+                        await edit_telegram_message(
+                            chat_id,
+                            message_id,
+                            f"✅ PRODUK DISETUJUI\n\n"
+                            f"Produk: {product_name}\n"
+                            f"Run ID: {run_id}\n"
+                            "Copywriter, Design, Video & QA sedang memproses...",
+                        )
+                    if run_id:
+                        asyncio.create_task(
+                            asyncio.to_thread(
+                                run_sequential_workflow_background,
+                                UUID(str(run_id)),
+                            )
+                        )
+                else:
+                    await answer_telegram_callback(
+                        callback_id,
+                        "Produk ditolak.",
+                    )
+                    if message_id is not None:
+                        await edit_telegram_message(
+                            chat_id,
+                            message_id,
+                            f"❌ PRODUK DITOLAK\nCatalog ID: {result.get('catalog_id')}",
+                        )
+            else:
+                await answer_telegram_callback(
+                    callback_id,
+                    result.get("message", "Approval produk gagal."),
+                )
+            return
+
         result = await asyncio.to_thread(
             process_approval,
             callback_data,
@@ -67,6 +178,14 @@ async def process_callback(callback: dict):
                     f"📋 SHOPEE AFFILIATE OFFICE\n\n"
                     f"Status: {label}\n"
                     f"Job ID: {result.get('job_id')}"
+                )
+
+            if decision == "approved" and result.get("job_id"):
+                asyncio.create_task(
+                    _auto_publish_after_approval(
+                        chat_id=chat_id,
+                        job_id=str(result["job_id"]),
+                    )
                 )
         else:
             await answer_telegram_callback(

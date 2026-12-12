@@ -16,7 +16,11 @@ const emptyForm = () => ({
   name: '',
   affiliate_url: '',
   price: '',
-  category: ''
+  category: '',
+  image_url: '',
+  rating: '',
+  sold_count: '',
+  commission: ''
 })
 
 const form = ref(emptyForm())
@@ -239,9 +243,21 @@ async function saveProduct() {
 
   try {
     const payload = {
-      ...form.value,
-      price: form.value.price !== ''
+      name: form.value.name,
+      affiliate_url: form.value.affiliate_url,
+      category: form.value.category || null,
+      image_url: form.value.image_url || null,
+      price: form.value.price !== '' && form.value.price !== null
         ? Number(form.value.price)
+        : null,
+      rating: form.value.rating !== '' && form.value.rating !== null
+        ? Number(form.value.rating)
+        : null,
+      sold_count: form.value.sold_count !== '' && form.value.sold_count !== null
+        ? Number(form.value.sold_count)
+        : null,
+      commission: form.value.commission !== '' && form.value.commission !== null
+        ? Number(form.value.commission)
         : null
     }
 
@@ -282,7 +298,11 @@ function editProduct(p) {
     name: p.name || '',
     affiliate_url: p.affiliate_url || '',
     price: p.price ?? '',
-    category: p.category || ''
+    category: p.category || '',
+    image_url: p.image_url || '',
+    rating: p.rating ?? '',
+    sold_count: p.sold_count ?? '',
+    commission: p.commission ?? ''
   }
 
   window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -1187,6 +1207,49 @@ onMounted(() => {
             </label>
           </div>
 
+          <label>
+            URL Foto Produk (untuk Design Agent)
+            <input
+              v-model="form.image_url"
+              type="url"
+              placeholder="https://cf.shopee.co.id/file/..."
+            >
+          </label>
+
+          <div class="two">
+            <label>
+              Rating (contoh: 5)
+              <input
+                v-model="form.rating"
+                type="number"
+                step="0.1"
+                min="0"
+                max="5"
+                placeholder="5"
+              >
+            </label>
+
+            <label>
+              Terjual (contoh: 150)
+              <input
+                v-model="form.sold_count"
+                type="number"
+                min="0"
+                placeholder="150"
+              >
+            </label>
+          </div>
+
+          <label>
+            Estimasi Komisi Ekstra (Rp)
+            <input
+              v-model="form.commission"
+              type="number"
+              min="0"
+              placeholder="15000"
+            >
+          </label>
+
           <div class="form-actions">
             <button type="submit">
               {{ editingId ? 'Simpan perubahan' : 'Simpan produk' }}
@@ -1292,13 +1355,18 @@ onMounted(() => {
           <h2>Daftar produk</h2>
         </div>
 
-        <button
-          class="secondary"
-          @click="load"
-          :disabled="loading"
-        >
-          {{ loading ? 'Memuat...' : 'Refresh' }}
-        </button>
+        <div class="row-actions">
+          <RouterLink to="/catalog" class="pill" style="text-decoration:none;">
+            Import CSV Katalog →
+          </RouterLink>
+          <button
+            class="secondary"
+            @click="load"
+            :disabled="loading"
+          >
+            {{ loading ? 'Memuat...' : 'Refresh' }}
+          </button>
+        </div>
       </div>
 
       <div v-if="!products.length" class="empty">

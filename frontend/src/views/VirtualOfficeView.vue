@@ -15,6 +15,7 @@ const runDetail = ref(null)
 
 const loading = ref(false)
 const launching = ref(false)
+const dailyRunning = ref(false)
 const error = ref('')
 const notice = ref('')
 const realtimeActive = ref(false)
@@ -161,6 +162,37 @@ async function launchOfficeRun() {
   }
 }
 
+async function runDailyBatch() {
+  if (dailyRunning.value || launching.value) return
+
+  dailyRunning.value = true
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const res = await fetch(`${api}/automation/run-research-slot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot: 'manual', max_products: 3 })
+    })
+
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || 'Gagal menjalankan Research slot.')
+    }
+
+    if (data.selected_count === 0) {
+      notice.value = data.message || 'Belum ada produk di katalog yang memenuhi kriteria (rating 5, terjual > 100, komisi ekstra).'
+    } else {
+      notice.value = `Research Agent memilih ${data.selected_count} produk & mengirim ${data.notifications_sent} approval ke Telegram!`
+    }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    dailyRunning.value = false
+  }
+}
+
 function stopPolling() {
   if (pollTimer) {
     clearInterval(pollTimer)
@@ -286,10 +318,20 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="launch-btn"
-          :disabled="!selectedProductId || launching"
+          :disabled="!selectedProductId || launching || dailyRunning"
           @click="launchOfficeRun"
         >
-          {{ launching ? 'Memulai AI Office...' : '▶ Jalankan AI Worker Office' }}
+          {{ launching ? 'Memulai AI Office...' : '▶ Jalankan Produk Ini' }}
+        </button>
+
+        <button
+          type="button"
+          class="daily-btn"
+          :disabled="dailyRunning || launching"
+          @click="runDailyBatch"
+          title="Pilih maks 3 produk dari katalog (rating 5, terjual > 100, komisi ekstra) & kirim approval ke Telegram"
+        >
+          {{ dailyRunning ? 'Memilih 3 Produk...' : '🤖 Research 3 Produk → Telegram' }}
         </button>
       </div>
 
@@ -628,6 +670,26 @@ h3 {
 }
 
 .launch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.daily-btn {
+  padding: 11px 14px;
+  border: 1px solid #0ea5e9;
+  border-radius: 8px;
+  background: rgba(14, 165, 233, 0.16);
+  color: #7dd3fc;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.daily-btn:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.28);
+}
+
+.daily-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
