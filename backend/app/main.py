@@ -81,7 +81,9 @@ def _get_cors_origins() -> list[str]:
 app = FastAPI(title="Shopee Affiliate Automation API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_get_cors_origins(),
+    allow_origins=[
+        "https://shopeeaffiliatefrontend.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
