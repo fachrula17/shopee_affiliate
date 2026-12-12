@@ -7,7 +7,10 @@ import { useRoute, useRouter } from 'vue-router'
 const route = useRoute()
 const router = useRouter()
 
-const api = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+const api = (
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+).replace(/\/+$/, '')
+
 const lastUpdated = ref(null)
 const loading = ref(false)
 const connectingThreads = ref(false)
