@@ -17,7 +17,7 @@ from app.integrations.telegram_service import (
 )
 from app.integrations.threads_publisher import publish_threads_job
 from app.services.database import db
-from app.services.orchestrator import run_sequential_workflow_background
+from app.services.scheduler_service import process_waiting_products
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
@@ -113,10 +113,9 @@ async def process_callback(callback: dict):
                 decision = result.get("decision", "")
                 if decision == "approved":
                     product_name = (result.get("product") or {}).get("name", "Produk")
-                    run_id = result.get("run_id")
                     await answer_telegram_callback(
                         callback_id,
-                        "Produk disetujui! AI Worker mulai bekerja.",
+                        "Produk disetujui! Masuk antrean waiting untuk Copywriter.",
                     )
                     if message_id is not None:
                         await edit_telegram_message(
@@ -124,16 +123,11 @@ async def process_callback(callback: dict):
                             message_id,
                             f"✅ PRODUK DISETUJUI\n\n"
                             f"Produk: {product_name}\n"
-                            f"Run ID: {run_id}\n"
-                            "Copywriter, Design, Video & QA sedang memproses...",
+                            "Status Produk: waiting → Copywriter & tim AI sedang memproses otomatis...",
                         )
-                    if run_id:
-                        asyncio.create_task(
-                            asyncio.to_thread(
-                                run_sequential_workflow_background,
-                                UUID(str(run_id)),
-                            )
-                        )
+                    asyncio.create_task(
+                        asyncio.to_thread(process_waiting_products, 3)
+                    )
                 else:
                     await answer_telegram_callback(
                         callback_id,

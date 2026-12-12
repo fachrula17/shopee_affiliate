@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from app.agents.copywriter_agent import run_copywriter_agent
 from app.agents.research_agent import select_daily_recommended_products
 from app.agents.task_helpers import (
     mark_task_done,
@@ -14,6 +15,7 @@ from app.integrations.telegram_handler import _auto_publish_after_approval
 from app.schemas.agent_schema import AgentTaskData
 from app.services.gemini_service import generate_json
 from app.services.orchestrator import get_agent_run_detail, list_agent_runs
+from app.services.scheduler_service import process_waiting_products
 from test_threads_integration import FakeDB
 
 
@@ -132,6 +134,96 @@ class AgentPipelineTests(unittest.TestCase):
         mock_pub.assert_called_once_with(job_id)
         mock_send.assert_awaited_once()
         self.assertIn("https://www.threads.net/@toko/post/1", mock_send.call_args.kwargs["message"])
+
+    def test_copywriter_only_processes_waiting_and_marks_done(self):
+        run_id = uuid4()
+        prod_waiting = str(uuid4())
+        prod_done = str(uuid4())
+        store = {
+            "products": [
+                {"id": prod_waiting, "name": "Prod Waiting", "affiliate_url": "https://s.shopee.co.id/w", "status": "waiting"},
+                {"id": prod_done, "name": "Prod Done", "affiliate_url": "https://s.shopee.co.id/d", "status": "done"},
+            ],
+            "agent_runs": [
+                {"id": str(run_id), "product_id": prod_waiting, "status": "running"},
+            ],
+            "agent_tasks": [
+                {"id": str(uuid4()), "run_id": str(run_id), "agent_name": "research", "status": "done", "output_data": {"product_name": "Prod Waiting"}},
+                {"id": str(uuid4()), "run_id": str(run_id), "agent_name": "copywriter", "status": "queued", "output_data": {}},
+            ],
+        }
+        fake_db = FakeDB(store)
+        q_cls = fake_db.table("x").__class__
+
+        class NeqQuery(q_cls):
+            def neq(self, key, value):
+                self.neq_filters = getattr(self, "neq_filters", []) + [(key, value)]
+                return self
+
+            def _matches(self, row):
+                if not super()._matches(row):
+                    return False
+                for k, v in getattr(self, "neq_filters", []):
+                    if row.get(k) == v:
+                        return False
+                return True
+
+        fake_db.table = lambda name: NeqQuery(name, store)
+
+        llm_output = {
+            "threads": {"title": "t", "caption": "Cerita real", "cta": "Cek"},
+            "instagram_reels": {"title": "r", "caption": "Cerita", "cta": "Klik"},
+            "instagram_story": {"title": "s", "caption": "Story", "cta": "Tap"},
+            "instagram": {"title": "i", "caption": "IG", "cta": "Cek"},
+            "facebook": {"title": "f", "caption": "FB", "cta": "Lihat"},
+            "video_brief": {"hook_3s": "h", "story_angle": "s", "curiosity_gap": "c", "soft_cta": "cta", "mood": "warm"},
+            "hashtags": ["#shopee"],
+        }
+
+        with (
+            patch("app.agents.copywriter_agent.db", return_value=fake_db),
+            patch("app.agents.copywriter_agent.generate_json", return_value=llm_output),
+        ):
+            res = run_copywriter_agent(run_id)
+
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(store["products"][0]["status"], "done")
+        self.assertIn("https://s.shopee.co.id/w", res["output_data"]["threads"]["cta"])
+
+        # Produk yang sudah done ditolak oleh Copywriter
+        run_done_id = uuid4()
+        store["agent_runs"].append({"id": str(run_done_id), "product_id": prod_done, "status": "running"})
+        store["agent_tasks"].append({"id": str(uuid4()), "run_id": str(run_done_id), "agent_name": "research", "status": "done", "output_data": {}})
+        store["agent_tasks"].append({"id": str(uuid4()), "run_id": str(run_done_id), "agent_name": "copywriter", "status": "queued", "output_data": {}})
+
+        with patch("app.agents.copywriter_agent.db", return_value=fake_db):
+            with self.assertRaises(RuntimeError):
+                run_copywriter_agent(run_done_id)
+
+    def test_process_waiting_products_claims_only_waiting_rows(self):
+        p_wait = str(uuid4())
+        p_done = str(uuid4())
+        store = {
+            "products": [
+                {"id": p_wait, "name": "Menunggu", "status": "waiting"},
+                {"id": p_done, "name": "Selesai", "status": "done"},
+            ],
+            "agent_runs": [],
+            "agent_tasks": [],
+        }
+        fake_db = FakeDB(store)
+
+        with (
+            patch("app.services.scheduler_service.db", return_value=fake_db),
+            patch("app.services.database.db", return_value=fake_db),
+            patch("app.services.scheduler_service.run_sequential_workflow", return_value={"status": "waiting_approval"}) as mock_wf,
+        ):
+            result = process_waiting_products(limit=3)
+
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["runs"][0]["product_id"], p_wait)
+        mock_wf.assert_called_once()
+        self.assertEqual(store["products"][1]["status"], "done")
 
 
 if __name__ == "__main__":

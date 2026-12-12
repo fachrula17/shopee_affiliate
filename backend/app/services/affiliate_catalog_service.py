@@ -6,7 +6,6 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from app.agents.manager_agent import create_agent_run
 from app.services.database import db
 
 
@@ -306,20 +305,21 @@ def select_catalog_batch(
     client = db()
     today_date = _today_wib_date()
 
-    existing_slot_resp = (
-        client.table("affiliate_product_catalog")
-        .select("id")
-        .eq("batch_date", today_date)
-        .eq("batch_slot", slot)
-        .execute()
-    )
-    if existing_slot_resp.data:
-        return {
-            "already_processed": True,
-            "batch_date": today_date,
-            "batch_slot": slot,
-            "selected": [],
-        }
+    if slot != "manual":
+        existing_slot_resp = (
+            client.table("affiliate_product_catalog")
+            .select("id")
+            .eq("batch_date", today_date)
+            .eq("batch_slot", slot)
+            .execute()
+        )
+        if existing_slot_resp.data:
+            return {
+                "already_processed": True,
+                "batch_date": today_date,
+                "batch_slot": slot,
+                "selected": [],
+            }
 
     avail_resp = (
         client.table("affiliate_product_catalog")
@@ -347,9 +347,9 @@ def select_catalog_batch(
 
     qualifying.sort(
         key=lambda p: (
-            1 if p.get("extra_commission") else 0,
-            float(p.get("commission") or 0),
             int(p.get("sold_count") or 0),
+            float(p.get("commission") or 0),
+            1 if p.get("extra_commission") else 0,
         ),
         reverse=True,
     )
@@ -447,32 +447,39 @@ def approve_catalog_product(catalog_id: str) -> dict:
         "sold_count": item.get("sold_count"),
         "commission": item.get("commission"),
         "source": "affiliate_catalog",
+        "status": "waiting",
     }
 
-    if existing_prod.data:
-        product = existing_prod.data[0]
-        client.table("products").update(product_payload).eq("id", product["id"]).execute()
-    else:
-        ins_prod = client.table("products").insert(product_payload).execute()
-        if not ins_prod.data:
-            raise RuntimeError("Gagal menyimpan produk yang disetujui ke tabel products.")
-        product = ins_prod.data[0]
+    try:
+        if existing_prod.data:
+            product = existing_prod.data[0]
+            upd_prod = client.table("products").update(product_payload).eq("id", product["id"]).execute()
+            if upd_prod.data:
+                product = upd_prod.data[0]
+        else:
+            ins_prod = client.table("products").insert(product_payload).execute()
+            if not ins_prod.data:
+                raise RuntimeError("Gagal menyimpan produk yang disetujui ke tabel products.")
+            product = ins_prod.data[0]
 
-    client.table("affiliate_product_catalog").update({
-        "status": "imported",
-        "imported_product_id": product["id"],
-        "updated_at": _now_utc_iso(),
-    }).eq("id", normalized).execute()
-
-    created_run = create_agent_run(UUID(product["id"]))
+        client.table("affiliate_product_catalog").update({
+            "status": "approved",
+            "imported_product_id": product["id"],
+            "updated_at": _now_utc_iso(),
+        }).eq("id", normalized).execute()
+    except Exception:
+        client.table("affiliate_product_catalog").update({
+            "status": current_status,
+            "updated_at": _now_utc_iso(),
+        }).eq("id", normalized).execute()
+        raise
 
     return {
         "success": True,
         "decision": "approved",
         "catalog_id": normalized,
         "product": product,
-        "run": created_run["run"],
-        "run_id": created_run["run"]["id"],
+        "product_id": product["id"],
     }
 
 

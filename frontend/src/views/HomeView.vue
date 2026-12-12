@@ -1396,6 +1396,8 @@ onMounted(() => {
         </div>
 
         <div class="row-actions">
+          <span class="pill">{{ p.status || 'waiting' }}</span>
+
           <button
             type="button"
             class="secondary"

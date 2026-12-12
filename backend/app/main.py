@@ -48,6 +48,8 @@ from app.services.database import db as get_db_client
 from app.services.gemini_service import get_gemini_model
 from app.services.scheduler_service import (
     daily_automation_loop,
+    process_waiting_products,
+    product_worker_loop,
     run_daily_automation,
     run_research_approval_slot,
 )
@@ -103,10 +105,11 @@ app.add_middleware(
 
 telegram_polling_task = None
 daily_scheduler_task = None
+product_worker_task = None
 
 @app.on_event("startup")
 async def start_telegram_polling():
-    global telegram_polling_task, daily_scheduler_task
+    global telegram_polling_task, daily_scheduler_task, product_worker_task
 
     enable_polling = os.getenv(
         "ENABLE_TELEGRAM_POLLING", "true"
@@ -126,9 +129,18 @@ async def start_telegram_polling():
             daily_automation_loop()
         )
 
+    enable_worker = os.getenv(
+        "ENABLE_PRODUCT_WORKER", "false"
+    ).lower() == "true"
+
+    if enable_worker and product_worker_task is None:
+        product_worker_task = asyncio.create_task(
+            product_worker_loop()
+        )
+
 @app.on_event("shutdown")
 async def stop_telegram_polling():
-    global telegram_polling_task, daily_scheduler_task
+    global telegram_polling_task, daily_scheduler_task, product_worker_task
 
     if telegram_polling_task is not None:
         telegram_polling_task.cancel()
@@ -149,6 +161,16 @@ async def stop_telegram_polling():
             pass
 
         daily_scheduler_task = None
+
+    if product_worker_task is not None:
+        product_worker_task.cancel()
+
+        try:
+            await product_worker_task
+        except asyncio.CancelledError:
+            pass
+
+        product_worker_task = None
 
 def db() -> Client:
     try:
@@ -845,6 +867,7 @@ class ProductIn(BaseModel):
     sold_count: Optional[int] = None
     commission: Optional[float] = None
     source: str = "manual"
+    status: Literal["waiting", "processing", "done", "failed"] = "waiting"
 
 class ProductUpdate(BaseModel):
     name: Optional[str] = None
@@ -855,6 +878,7 @@ class ProductUpdate(BaseModel):
     rating: Optional[float] = None
     sold_count: Optional[int] = None
     commission: Optional[float] = None
+    status: Optional[Literal["waiting", "processing", "done", "failed"]] = None
 
 
 class DailyAutomationIn(BaseModel):
@@ -958,19 +982,24 @@ def list_products():
     return db().table("products").select("*").order("created_at", desc=True).execute().data
 
 @app.post("/products")
-def create_product(payload: ProductIn):
+def create_product(payload: ProductIn, background_tasks: BackgroundTasks):
     row = payload.model_dump(mode="json")
     result = db().table("products").insert(row).execute()
-    return result.data[0] if result.data else {}
+    created = result.data[0] if result.data else {}
+    if created.get("status") == "waiting":
+        background_tasks.add_task(process_waiting_products, 3)
+    return created
 
 
 @app.post("/products/import")
-def import_products(items: list[ProductIn]):
+def import_products(items: list[ProductIn], background_tasks: BackgroundTasks):
     if not items:
         raise HTTPException(400, "Daftar produk kosong.")
     rows = [item.model_dump(mode="json") for item in items[:50]]
     result = db().table("products").insert(rows).execute()
     inserted = result.data or []
+    if inserted:
+        background_tasks.add_task(process_waiting_products, 3)
     return {
         "success": True,
         "imported": len(inserted),
@@ -998,22 +1027,47 @@ def trigger_daily_automation(
     )
 
 
-@app.post("/automation/run-research-slot")
-def trigger_research_slot(
-    payload: Optional[ResearchSlotIn] = Body(default=None),
-    x_cron_secret: Optional[str] = Header(default=None),
-):
+def _verify_cron_auth(
+    x_cron_secret: Optional[str],
+    authorization: Optional[str],
+) -> None:
     expected_secret = os.getenv("CRON_SECRET")
-    if expected_secret and x_cron_secret != expected_secret:
+    if not expected_secret:
+        return
+    bearer = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer = authorization[7:].strip()
+    if x_cron_secret != expected_secret and bearer != expected_secret:
         raise HTTPException(status_code=403, detail="Cron secret tidak valid.")
 
-    slot = payload.slot if payload else "manual"
-    max_products = payload.max_products if payload else 3
+
+@app.api_route("/automation/run-research-slot", methods=["GET", "POST"])
+def trigger_research_slot(
+    payload: Optional[ResearchSlotIn] = Body(default=None),
+    slot: Optional[str] = None,
+    max_products: int = 3,
+    x_cron_secret: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    _verify_cron_auth(x_cron_secret, authorization)
+
+    chosen_slot = payload.slot if payload else (slot or "auto")
+    chosen_max = payload.max_products if payload else max_products
 
     return run_research_approval_slot(
-        slot=slot,
-        max_products=max(1, min(max_products, 10)),
+        slot=chosen_slot,
+        max_products=max(1, min(chosen_max, 10)),
     )
+
+
+@app.api_route("/automation/process-waiting-products", methods=["GET", "POST"])
+def trigger_waiting_products_worker(
+    limit: int = 3,
+    x_cron_secret: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    _verify_cron_auth(x_cron_secret, authorization)
+    return process_waiting_products(limit=max(1, min(limit, 10)))
 
 
 @app.get("/affiliate-catalog")
@@ -1050,13 +1104,11 @@ def approve_affiliate_catalog_item(
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("message", "Gagal menyetujui produk."))
 
-    run_id = result.get("run_id")
-    if run_id:
-        background_tasks.add_task(run_sequential_workflow_background, UUID(str(run_id)))
+    background_tasks.add_task(process_waiting_products, 3)
 
     return {
         "success": True,
-        "message": "Produk disetujui, masuk ke daftar produk, dan AI Worker mulai bekerja.",
+        "message": "Produk disetujui (status waiting) dan otomatis diproses oleh Copywriter & tim AI.",
         "data": result,
     }
 

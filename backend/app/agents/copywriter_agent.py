@@ -47,6 +47,7 @@ def run_copywriter_agent(run_id: UUID) -> dict:
 
     client = db()
     task_id = None
+    product_id = None
 
     try:
         # Ambil hasil Research Agent
@@ -90,7 +91,7 @@ def run_copywriter_agent(run_id: UUID) -> dict:
         # Tandai sedang berjalan
         mark_task_running(client, run_id, task_id, "copywriter")
 
-        # Ambil affiliate_url langsung dari produk agar selalu tercantum akurat
+        # Ambil affiliate_url dan status produk; hanya proses produk status waiting/processing
         affiliate_url = None
         run_resp = (
             client.table("agent_runs")
@@ -100,15 +101,22 @@ def run_copywriter_agent(run_id: UUID) -> dict:
             .execute()
         )
         if run_resp.data and run_resp.data[0].get("product_id"):
+            product_id = run_resp.data[0]["product_id"]
             prod_resp = (
                 client.table("products")
-                .select("affiliate_url, price, rating, sold_count")
-                .eq("id", run_resp.data[0]["product_id"])
+                .select("affiliate_url, price, rating, sold_count, status")
+                .eq("id", product_id)
                 .limit(1)
                 .execute()
             )
             if prod_resp.data:
-                affiliate_url = prod_resp.data[0].get("affiliate_url")
+                prod_row = prod_resp.data[0]
+                affiliate_url = prod_row.get("affiliate_url")
+                prod_status = prod_row.get("status")
+                if prod_status == "done":
+                    raise RuntimeError(
+                        "Produk sudah berstatus done. Copywriter hanya mengerjakan produk berstatus waiting."
+                    )
 
         prompt = f"""
 Kamu adalah Copywriter Agent spesialis storytelling nyata (real life story) & soft-selling untuk konten Shopee Affiliate.
@@ -197,6 +205,10 @@ Hasil harus berupa JSON valid tanpa markdown.
         # Simpan hasil Copywriter
         mark_task_done(client, task_id, content_data)
 
+        # Tandai status produk menjadi 'done' setelah Copywriter selesai mengerjakan
+        if product_id:
+            client.table("products").update({"status": "done"}).eq("id", product_id).execute()
+
         return {
             "agent_name": "copywriter",
             "status": "done",
@@ -205,6 +217,11 @@ Hasil harus berupa JSON valid tanpa markdown.
 
     except Exception as e:
         mark_task_failed(client, run_id, "copywriter", str(e), task_id=task_id)
+        if product_id:
+            try:
+                client.table("products").update({"status": "failed"}).eq("id", product_id).neq("status", "done").execute()
+            except Exception:
+                pass
         raise RuntimeError(
             f"Copywriter Agent gagal: {str(e)}"
         ) from e

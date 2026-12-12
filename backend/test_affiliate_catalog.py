@@ -86,7 +86,8 @@ class AffiliateCatalogTests(unittest.TestCase):
 
         self.assertFalse(first["already_processed"])
         self.assertEqual(len(first["selected"]), 3)
-        self.assertEqual([x["name"] for x in first["selected"]], ["Good C", "Good B", "Good A"])
+        # Prioritas utama: terjual paling banyak (sold_count DESC), lalu komisi paling besar (commission DESC)
+        self.assertEqual([x["name"] for x in first["selected"]], ["Good B", "Good A", "Good C"])
         self.assertTrue(second["already_processed"])
         self.assertEqual(len(second["selected"]), 0)
 
@@ -130,8 +131,10 @@ class AffiliateCatalogTests(unittest.TestCase):
         self.assertTrue(res_ok["success"])
         self.assertEqual(len(store["products"]), 1)
         self.assertEqual(store["products"][0]["name"], "Produk Disetujui")
-        self.assertEqual(store["affiliate_product_catalog"][0]["status"], "imported")
-        self.assertEqual(len(store["agent_runs"]), 1)
+        self.assertEqual(store["products"][0]["status"], "waiting")
+        self.assertEqual(store["affiliate_product_catalog"][0]["status"], "approved")
+        self.assertEqual(store["affiliate_product_catalog"][0]["imported_product_id"], store["products"][0]["id"])
+        self.assertEqual(len(store["agent_runs"]), 0)
 
         self.assertTrue(res_rej["success"])
         self.assertEqual(store["affiliate_product_catalog"][1]["status"], "rejected")

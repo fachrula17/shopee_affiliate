@@ -10,6 +10,7 @@ from app.integrations.telegram_service import (
     send_telegram_message,
 )
 from app.services.affiliate_catalog_service import select_catalog_batch
+from app.services.database import db
 from app.services.orchestrator import (
     run_sequential_workflow,
     run_sequential_workflow_background,
@@ -45,10 +46,14 @@ def run_research_approval_slot(
 ) -> dict:
     """
     Menjalankan Research Agent untuk memilih maksimal `max_products` (3) produk
-    dari `affiliate_product_catalog` (rating 5, terjual > 100, ada komisi ekstra)
+    dari `affiliate_product_catalog` (terjual paling banyak, komisi paling besar)
     dan mengirimkannya ke Telegram untuk approval user terlebih dahulu.
     Copywriter baru berjalan setelah user menyetujui produk di Telegram.
     """
+
+    if slot == "auto":
+        now_wib = datetime.now(WIB_TZ)
+        slot = _resolve_active_slot(now_wib, get_configured_slots()) or now_wib.strftime("%H:00")
 
     batch = select_catalog_batch(slot=slot, limit=max_products)
     selected = batch.get("selected") or []
@@ -213,3 +218,94 @@ async def daily_automation_loop() -> None:
         except Exception as exc:
             print(f"Daily scheduler error: {exc}")
             await asyncio.sleep(60)
+
+
+def process_waiting_products(limit: int = 3) -> dict:
+    """
+    Worker otomatis yang mencari produk baru di tabel `products` dengan status='waiting',
+    lalu langsung menjalankan Research -> Copywriter (mengubah status menjadi 'done')
+    -> Design -> Video -> QA -> Publishing + Telegram Approval.
+    """
+
+    client = db()
+
+    waiting_resp = (
+        client.table("products")
+        .select("id, name, status")
+        .eq("status", "waiting")
+        .order("created_at", desc=False)
+        .limit(limit)
+        .execute()
+    )
+    waiting_rows = waiting_resp.data or []
+
+    if not waiting_rows:
+        return {
+            "success": True,
+            "processed": 0,
+            "runs": [],
+        }
+
+    runs_summary = []
+
+    for prod in waiting_rows:
+        product_id = prod["id"]
+
+        claim_resp = (
+            client.table("products")
+            .update({"status": "processing"})
+            .eq("id", product_id)
+            .eq("status", "waiting")
+            .execute()
+        )
+        if not claim_resp.data:
+            continue
+
+        run_id = None
+        try:
+            created = create_agent_run(UUID(str(product_id)))
+            run_id = created["run"]["id"]
+            wf_result = run_sequential_workflow(UUID(str(run_id)))
+            runs_summary.append({
+                "product_id": product_id,
+                "product_name": prod.get("name"),
+                "run_id": run_id,
+                "status": wf_result.get("status"),
+            })
+        except Exception as exc:
+            try:
+                client.table("products").update({"status": "failed"}).eq("id", product_id).neq("status", "done").execute()
+            except Exception:
+                pass
+            runs_summary.append({
+                "product_id": product_id,
+                "product_name": prod.get("name"),
+                "run_id": run_id,
+                "status": "failed",
+                "error": str(exc),
+            })
+
+    return {
+        "success": True,
+        "processed": len(runs_summary),
+        "runs": runs_summary,
+    }
+
+
+async def product_worker_loop() -> None:
+    """
+    Background worker yang memantau tabel `products` (status='waiting') secara otomatis
+    tanpa perlu klik tombol Run AI manual. Aktif jika ENABLE_PRODUCT_WORKER=true.
+    """
+
+    interval = max(5, int(os.getenv("PRODUCT_WORKER_INTERVAL_SECONDS", "15")))
+
+    while True:
+        try:
+            await asyncio.to_thread(process_waiting_products, 3)
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Product worker loop error: {exc}")
+            await asyncio.sleep(interval)

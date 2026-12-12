@@ -34,14 +34,14 @@ const stats = computed(() => ({
   total: items.value.length,
   available: items.value.filter(i => i.status === 'available').length,
   pending: items.value.filter(i => i.status === 'pending_approval').length,
-  imported: items.value.filter(i => i.status === 'imported').length
+  approved: items.value.filter(i => i.status === 'approved' || i.status === 'imported').length
 }))
 
 const STATUS_LABELS = {
   available: 'Available',
   pending_approval: 'Menunggu Approval',
-  approved: 'Disetujui',
-  imported: 'Masuk Produksi AI',
+  approved: 'Approved',
+  imported: 'Approved',
   rejected: 'Ditolak'
 }
 
@@ -249,8 +249,8 @@ onMounted(loadCatalog)
         <strong>{{ stats.pending }}</strong>
       </article>
       <article class="stat-card">
-        <span>Diproses Tim AI</span>
-        <strong>{{ stats.imported }}</strong>
+        <span>Approved</span>
+        <strong>{{ stats.approved }}</strong>
       </article>
     </section>
 
@@ -314,7 +314,7 @@ onMounted(loadCatalog)
           <option value="all">Semua Status ({{ items.length }})</option>
           <option value="available">Available</option>
           <option value="pending_approval">Menunggu Approval</option>
-          <option value="imported">Diproses Tim AI</option>
+          <option value="approved">Approved</option>
           <option value="rejected">Ditolak</option>
         </select>
       </div>
