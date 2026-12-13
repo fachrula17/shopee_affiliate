@@ -11,6 +11,7 @@ from app.services.affiliate_catalog_service import (
     reject_catalog_product,
     select_catalog_batch,
 )
+from app.services.product_image_finder import backfill_missing_product_images
 from test_threads_integration import FakeDB
 
 
@@ -139,6 +140,7 @@ class AffiliateCatalogTests(unittest.TestCase):
         with (
             patch("app.services.affiliate_catalog_service.db", return_value=fake_db),
             patch("app.services.database.db", return_value=fake_db),
+            patch("app.services.product_image_finder.download_and_validate_image", return_value=b"fake-jpeg"),
             patch("app.services.affiliate_catalog_service.delete_storage_files", side_effect=lambda paths: removed_paths.extend(paths) or paths),
         ):
             res_ok = approve_catalog_product(cat_ok)
@@ -158,6 +160,97 @@ class AffiliateCatalogTests(unittest.TestCase):
         self.assertEqual(len(store["image_assets"]), 0)
         self.assertIn("asset/rej_1.png", removed_paths)
         self.assertIn("asset/rej_2.png", removed_paths)
+
+    def test_approve_catalog_product_resolves_null_image_and_saves_to_products(self):
+        cat_id = str(uuid4())
+        resolved_img = "https://down-id.img.susercontent.com/file/resolved-dress-123.jpg"
+        store = {
+            "affiliate_product_catalog": [
+                {
+                    "id": cat_id,
+                    "name": "Anesca - Aluna Dress",
+                    "affiliate_url": "https://s.shopee.co.id/6L6ixNKC6g",
+                    "shop_name": "anesca store",
+                    "price": 138300,
+                    "image_url": None,
+                    "sold_count": 1000,
+                    "commission": 15210,
+                    "status": "pending_approval",
+                }
+            ],
+            "products": [],
+        }
+        fake_db = FakeDB(store)
+
+        with (
+            patch("app.services.affiliate_catalog_service.db", return_value=fake_db),
+            patch(
+                "app.services.product_image_finder._extract_product_images_from_url",
+                return_value=[resolved_img],
+            ),
+            patch(
+                "app.services.product_image_finder.download_and_validate_image",
+                return_value=b"valid-jpeg-bytes",
+            ),
+        ):
+            res = approve_catalog_product(cat_id)
+
+        self.assertTrue(res["success"])
+        self.assertEqual(store["affiliate_product_catalog"][0]["image_url"], resolved_img)
+        self.assertEqual(len(store["products"]), 1)
+        self.assertEqual(store["products"][0]["image_url"], resolved_img)
+        self.assertEqual(store["products"][0]["status"], "waiting")
+
+    def test_backfill_missing_product_images_updates_null_rows(self):
+        prod_id = str(uuid4())
+        resolved_img = "https://down-id.img.susercontent.com/file/backfilled-tumbler.jpg"
+        store = {
+            "products": [
+                {
+                    "id": prod_id,
+                    "name": "CucuLemon Tumbler 890ML",
+                    "affiliate_url": "https://s.shopee.co.id/4B2ENOSRVI",
+                    "image_url": None,
+                }
+            ],
+            "affiliate_product_catalog": [
+                {
+                    "id": str(uuid4()),
+                    "name": "CucuLemon Tumbler 890ML",
+                    "affiliate_url": "https://s.shopee.co.id/4B2ENOSRVI",
+                    "imported_product_id": prod_id,
+                    "image_url": None,
+                }
+            ],
+        }
+        fake_db = FakeDB(store)
+        q_cls = fake_db.table("x").__class__
+
+        class NullFilterQuery(q_cls):
+            def is_(self, key, val):
+                target = None if str(val).lower() == "null" else val
+                self.filters.append((key, target))
+                return self
+
+        fake_db.table = lambda name: NullFilterQuery(name, store)
+
+        with (
+            patch("app.services.database.db", return_value=fake_db),
+            patch(
+                "app.services.product_image_finder._extract_product_images_from_url",
+                return_value=[resolved_img],
+            ),
+            patch(
+                "app.services.product_image_finder.download_and_validate_image",
+                return_value=b"valid-jpeg-bytes",
+            ),
+        ):
+            res = backfill_missing_product_images(limit=10, include_catalog=True)
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["updated_products_count"], 1)
+        self.assertEqual(store["products"][0]["image_url"], resolved_img)
+        self.assertEqual(store["affiliate_product_catalog"][0]["image_url"], resolved_img)
 
     def test_cleanup_rejected_publishing_job_purges_product_when_all_jobs_rejected(self):
         cat_id = str(uuid4())

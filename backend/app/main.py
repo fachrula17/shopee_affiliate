@@ -76,6 +76,7 @@ from app.services.browserless_service import (
     is_browserless_configured,
     test_browserless_connection,
 )
+from app.services.product_image_finder import backfill_missing_product_images
 
 load_dotenv()
 
@@ -2128,6 +2129,27 @@ def social_account_detail(account_id: str):
             status_code=500,
             detail=f"Gagal mengambil detail akun: {str(e)}"
         )
+
+@app.post("/products/backfill-images")
+def backfill_products_images_endpoint(
+    limit: int = 10,
+    include_catalog: bool = True,
+):
+    """
+    Mengisi kolom `image_url` yang masih NULL pada tabel `products` dan `affiliate_product_catalog`
+    secara bertahap dengan mengambil gambar dari link Shopee affiliate / Google Custom Search.
+    """
+    try:
+        return backfill_missing_product_images(
+            limit=max(1, min(limit, 50)),
+            include_catalog=include_catalog,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gagal backfill gambar produk: {str(exc)}",
+        )
+
 
 @app.get("/browserless-test")
 def browserless_test():

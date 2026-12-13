@@ -89,14 +89,15 @@ class AgentPipelineTests(unittest.TestCase):
         p_already = str(uuid4())
         store = {
             "products": [
-                {"id": p_already, "name": "Sudah Run", "rating": 5.0, "sold_count": 500, "commission": 20000},
-                {"id": str(uuid4()), "name": "Rating Kurang", "rating": 4.8, "sold_count": 500, "commission": 20000},
-                {"id": str(uuid4()), "name": "Terjual Kurang", "rating": 5.0, "sold_count": 80, "commission": 20000},
-                {"id": str(uuid4()), "name": "Tanpa Komisi", "rating": 5.0, "sold_count": 200, "commission": 0},
-                {"id": str(uuid4()), "name": "Lolos 1", "rating": 5.0, "sold_count": 120, "commission": 5000},
-                {"id": str(uuid4()), "name": "Lolos 2", "rating": 5.0, "sold_count": 300, "commission": 15000},
-                {"id": str(uuid4()), "name": "Lolos 3", "rating": 5.0, "sold_count": 250, "commission": 25000},
-                {"id": str(uuid4()), "name": "Lolos 4", "rating": 5.0, "sold_count": 150, "commission": 3000},
+                {"id": p_already, "name": "Sudah Run", "rating": 5.0, "sold_count": 500, "commission": 20000, "image_url": "https://down-id.img.susercontent.com/file/already.jpg"},
+                {"id": str(uuid4()), "name": "Tanpa Gambar", "rating": 5.0, "sold_count": 900, "commission": 30000, "image_url": None},
+                {"id": str(uuid4()), "name": "Rating Kurang", "rating": 4.8, "sold_count": 500, "commission": 20000, "image_url": "https://down-id.img.susercontent.com/file/r.jpg"},
+                {"id": str(uuid4()), "name": "Terjual Kurang", "rating": 5.0, "sold_count": 80, "commission": 20000, "image_url": "https://down-id.img.susercontent.com/file/s.jpg"},
+                {"id": str(uuid4()), "name": "Tanpa Komisi", "rating": 5.0, "sold_count": 200, "commission": 0, "image_url": "https://down-id.img.susercontent.com/file/c.jpg"},
+                {"id": str(uuid4()), "name": "Lolos 1", "rating": 5.0, "sold_count": 120, "commission": 5000, "image_url": "https://down-id.img.susercontent.com/file/1.jpg"},
+                {"id": str(uuid4()), "name": "Lolos 2", "rating": 5.0, "sold_count": 300, "commission": 15000, "image_url": "https://down-id.img.susercontent.com/file/2.jpg"},
+                {"id": str(uuid4()), "name": "Lolos 3", "rating": 5.0, "sold_count": 250, "commission": 25000, "image_url": "https://down-id.img.susercontent.com/file/3.jpg"},
+                {"id": str(uuid4()), "name": "Lolos 4", "rating": 5.0, "sold_count": 150, "commission": 3000, "image_url": "https://down-id.img.susercontent.com/file/4.jpg"},
             ],
             "agent_runs": [{"id": str(uuid4()), "product_id": p_already, "created_at": "2099-01-01T00:00:00+00:00"}],
         }

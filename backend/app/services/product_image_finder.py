@@ -11,6 +11,11 @@ import httpx
 from PIL import Image
 
 
+from app.services.browserless_service import (
+    get_browserless_base_url,
+    get_browserless_token,
+)
+
 GOOGLE_CSE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
 
 USER_AGENT = (
@@ -38,15 +43,13 @@ _PROMO_NOISE_RE = re.compile(
 
 def _allowed_hosts() -> tuple[str, ...]:
     """
-    Domain gambar yang diizinkan.
-
-    Tambahkan domain CDN resmi penjual melalui:
-    IMAGE_ALLOWED_HOSTS=cdn.toko.com,gambar.toko.com
+    Domain halaman Shopee yang diizinkan untuk diekstrak dari affiliate_url.
     """
     defaults = (
         "susercontent.com",
         "shopee.co.id",
         "shopee.com",
+        "shope.ee",
     )
 
     extra = tuple(
@@ -72,19 +75,40 @@ def _host_is_allowed(hostname: str | None) -> bool:
     )
 
 
-def _valid_image_url(url: str | None) -> bool:
+def _is_unsafe_or_private_host(hostname: str | None) -> bool:
+    if not hostname:
+        return True
+    host = hostname.lower().strip().rstrip(".")
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return True
+    if host.startswith(("10.", "192.168.", "169.254.")) or re.match(
+        r"^172\.(1[6-9]|2\d|3[01])\.", host
+    ):
+        return True
+    return False
+
+
+def _valid_image_url(
+    url: str | None,
+    restrict_hosts: bool = True,
+) -> bool:
     if not url:
         return False
 
     try:
         parsed = urlparse(str(url))
+        host = parsed.hostname
 
+        if parsed.scheme != "https" or not host or _is_unsafe_or_private_host(host):
+            return False
+
+        if restrict_hosts and not _host_is_allowed(host):
+            return False
+
+        lowered_path = parsed.path.lower()
         return (
-            parsed.scheme == "https"
-            and bool(parsed.hostname)
-            and _host_is_allowed(parsed.hostname)
-            and "favicon" not in parsed.path.lower()
-            and not parsed.path.lower().endswith(".svg")
+            "favicon" not in lowered_path
+            and not lowered_path.endswith(".svg")
         )
     except Exception:
         return False
@@ -316,47 +340,75 @@ def build_image_search_query(
 
 
 
+def _quick_http_shopee_meta(page_url: str) -> tuple[str | None, list[str]]:
+    """
+    Mencoba HTTP GET standar secara cepat (timeout 6s) untuk me-resolve shortlink s.shopee.co.id
+    dan mengambil metadata og:image / JSON-LD / CDN tanpa menunggu Browserless bila langsung tersedia.
+    """
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+            resp = client.get(str(page_url), headers=headers)
+            final_url = str(resp.url)
+            if resp.status_code >= 400:
+                return final_url, []
+            content_type = (resp.headers.get("content-type") or "").lower()
+            if "html" not in content_type:
+                return final_url, []
+            body = resp.text[:350_000]
+    except Exception:
+        return None, []
+
+    found: list[str] = []
+    for candidate in _extract_embedded_image_urls(body):
+        if candidate not in found:
+            found.append(candidate)
+
+    parser = _ProductImageParser()
+    try:
+        parser.feed(body)
+        for raw_url in parser.images:
+            resolved = urljoin(final_url, raw_url)
+            if _valid_image_url(resolved, restrict_hosts=True) and resolved not in found:
+                found.append(resolved)
+    except Exception:
+        pass
+    return final_url, found
+
+
 def _extract_product_images_from_url(
     page_url: str | None,
 ) -> list[str]:
     """
-    Mengambil kandidat gambar dari halaman produk menggunakan
-    Browserless Content API.
-
-    Browserless menjalankan JavaScript dan mengembalikan
-    HTML hasil render browser.
-
-    Sumber:
-    - og:image
-    - twitter:image
-    - JSON-LD
-    - img src / data-src / data-original
-    - srcset
-
+    Mengambil kandidat gambar dari link produk Shopee:
+    1. Cek cepat HTTP GET standar (resolve redirect + og:image/CDN).
+    2. Jika belum ditemukan dan BROWSERLESS_TOKEN tersedia, gunakan Browserless /content API.
     Tidak melewati login, CAPTCHA, atau anti-bot.
     """
-
     if not page_url:
         return []
 
     parsed = urlparse(str(page_url))
-
-    if (
-        parsed.scheme != "https"
-        or not _host_is_allowed(parsed.hostname)
-    ):
+    if parsed.scheme != "https" or not _host_is_allowed(parsed.hostname):
         print("Domain halaman produk tidak diizinkan.")
         return []
 
-    token = os.getenv("BROWSERLESS_TOKEN")
+    resolved_url, quick_candidates = _quick_http_shopee_meta(str(page_url))
+    if quick_candidates:
+        return quick_candidates[:30]
 
+    target_url = resolved_url if resolved_url and _host_is_allowed(urlparse(resolved_url).hostname) else str(page_url)
+
+    token = get_browserless_token()
     if not token:
         print("BROWSERLESS_TOKEN belum dikonfigurasi.")
         return []
 
-    endpoint = (
-        "https://production-sfo.browserless.io/content"
-    )
+    endpoint = f"{get_browserless_base_url()}/content"
 
     try:
         response = httpx.post(
@@ -367,47 +419,25 @@ def _extract_product_images_from_url(
                 "Content-Type": "application/json",
             },
             json={
-                "url": str(page_url),
-
-                # Tunggu halaman selesai dimuat.
+                "url": target_url,
                 "gotoOptions": {
                     "waitUntil": "domcontentloaded",
-                    "timeout": 30000,
+                    "timeout": 20000,
                 },
-
-                # Tunggu elemen gambar Shopee muncul.
                 "waitForSelector": {
-                    "selector": (
-                        'img[src*="susercontent.com/file/"]'
-                    ),
-                    "timeout": 12000,
+                    "selector": 'img[src*="susercontent.com/file/"]',
+                    "timeout": 5000,
                 },
-
-                # Beri waktu gambar untuk selesai dimuat.
-                "waitForFunction": {
-                    "fn": (
-                        "() => Array.from(document.images).some("
-                        "img => img.src.includes("
-                        "'susercontent.com/file/') "
-                        "&& img.complete "
-                        "&& img.naturalWidth > 0"
-                        ")"
-                    ),
-                    "timeout": 12000,
-                },
-
-                # Jika elemen gambar tidak muncul dalam waktu
-                # tunggu, tetap kembalikan HTML yang tersedia.
                 "bestAttempt": True,
             },
-            timeout=60.0,
+            timeout=32.0,
         )
 
         if response.status_code >= 400:
             print(
                 "Browserless gagal mengambil halaman:",
                 response.status_code,
-                response.text[:500],
+                response.text[:300],
             )
             return []
 
@@ -423,10 +453,7 @@ def _extract_product_images_from_url(
             return []
 
         body = response.text[:500_000]
-
-        # Browserless mengembalikan HTML hasil render.
-        # Gunakan URL halaman produk sebagai basis URL relatif.
-        final_url = str(page_url)
+        final_url = target_url
 
         print("BROWSERLESS STATUS:", response.status_code)
         print("BROWSERLESS HTML LENGTH:", len(body))
@@ -561,95 +588,103 @@ def _extract_og_image_from_url(
 def search_google_cse_images(
     query: str,
     num: int = 5,
+    shop_name: str | None = None,
 ) -> list[str]:
     """
-    Google CSE opsional.
-    Tidak aktif secara default.
+    Mencari gambar produk lewat Google Custom Search JSON API.
+    Otomatis aktif bila GOOGLE_CSE_API_KEY & GOOGLE_CSE_CX terisi,
+    kecuali ENABLE_GOOGLE_CSE=false secara eksplisit.
     """
-
-    enabled = (
-        os.getenv("ENABLE_GOOGLE_CSE", "false").lower()
-        == "true"
-    )
-
-    if not enabled:
+    explicit_flag = os.getenv("ENABLE_GOOGLE_CSE", "").strip().lower()
+    if explicit_flag in ("false", "0", "no"):
         return []
 
-    api_key = (
-        os.getenv("GOOGLE_CSE_API_KEY") or ""
-    ).strip()
-
-    cx = (
-        os.getenv("GOOGLE_CSE_CX") or ""
-    ).strip()
+    api_key = (os.getenv("GOOGLE_CSE_API_KEY") or "").strip()
+    cx = (os.getenv("GOOGLE_CSE_CX") or "").strip()
 
     if not api_key or not cx or not query.strip():
         return []
 
-    params = {
-        "key": api_key,
-        "cx": cx,
-        "q": query.strip(),
-        "searchType": "image",
-        "num": min(10, max(1, num)),
-        "safe": "active",
-        "gl": "id",
-        "hl": "id",
-    }
+    queries = []
+    if shop_name and shop_name.strip():
+        queries.append(f"{query.strip()} {shop_name.strip()} shopee")
+    queries.append(f"{query.strip()} shopee")
+    queries.append(query.strip())
 
-    try:
-        with httpx.Client(timeout=12.0) as client:
-            response = client.get(
-                GOOGLE_CSE_ENDPOINT,
-                params=params,
-            )
+    candidates: list[dict] = []
+    seen_urls: set[str] = set()
 
-            if response.status_code != 200:
-                print(
-                    "Google CSE gagal:",
-                    response.status_code,
-                )
-                return []
+    for q in queries:
+        params = {
+            "key": api_key,
+            "cx": cx,
+            "q": q,
+            "searchType": "image",
+            "num": min(10, max(1, num)),
+            "safe": "active",
+            "imgType": "photo",
+            "gl": "id",
+            "hl": "id",
+        }
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                response = client.get(GOOGLE_CSE_ENDPOINT, params=params)
+                if response.status_code != 200:
+                    print("Google CSE gagal:", response.status_code)
+                    break
+                payload = response.json()
+        except Exception as exc:
+            print("Google CSE request gagal:", str(exc)[:200])
+            break
 
-            payload = response.json()
+        for item in payload.get("items") or []:
+            link = str(item.get("link") or "").strip()
+            if not _valid_image_url(link, restrict_hosts=False) or link in seen_urls:
+                continue
+            domain = (urlparse(link).hostname or "").lower()
+            if any(
+                domain == blocked or domain.endswith("." + blocked)
+                for blocked in _BLOCKED_STOCK_DOMAINS
+            ):
+                continue
+            image_meta = item.get("image") or {}
+            w = int(image_meta.get("width") or 0)
+            h = int(image_meta.get("height") or 0)
+            if (w and w < 200) or (h and h < 200):
+                continue
+            seen_urls.add(link)
+            candidates.append(item)
 
-    except Exception as exc:
-        print(
-            "Google CSE request gagal:",
-            str(exc)[:200],
-        )
-        return []
+        if len(candidates) >= num:
+            break
 
-    results = []
-
-    for item in payload.get("items") or []:
-        link = str(item.get("link") or "").strip()
-
-        if not _valid_image_url(link):
-            continue
-
+    def _score(item: dict) -> float:
+        link = str(item.get("link") or "").lower()
         domain = (urlparse(link).hostname or "").lower()
+        meta = item.get("image") or {}
+        w = int(meta.get("width") or 0)
+        h = int(meta.get("height") or 0)
+        score = 0.0
+        if "susercontent" in domain or "shopee" in domain:
+            score += 4.0
+        elif any(cdn in domain for cdn in ("tokopedia", "lazada", "blibli", "shopify")):
+            score += 2.0
+        if w >= 500 and h >= 500:
+            score += 2.0
+        return score
 
-        if any(
-            domain == blocked or domain.endswith("." + blocked)
-            for blocked in _BLOCKED_STOCK_DOMAINS
-        ):
-            continue
-
-        if link not in results:
-            results.append(link)
-
-    return results
-
+    candidates.sort(key=_score, reverse=True)
+    return [str(item["link"]).strip() for item in candidates]
 
 
 def download_and_validate_image(
     image_url: str | None,
     max_side: int = 1280,
+    restrict_hosts: bool = False,
 ) -> bytes | None:
-    """Mengunduh dan memvalidasi gambar sebelum digunakan renderer."""
+    """Mengunduh dan memvalidasi gambar sebelum disimpan ke products.image_url / renderer."""
 
-    if not _valid_image_url(image_url):
+    if not _valid_image_url(image_url, restrict_hosts=restrict_hosts):
         print("IMAGE DEBUG: URL tidak lolos validasi awal.")
         return None
 
@@ -660,8 +695,9 @@ def download_and_validate_image(
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Referer": "https://shopee.co.id/",
     }
+    if _host_is_allowed(parsed.hostname):
+        headers["Referer"] = "https://shopee.co.id/"
 
     try:
         with httpx.Client(
@@ -692,7 +728,9 @@ def download_and_validate_image(
 
                 final_host = response.url.host
 
-                if not _host_is_allowed(final_host):
+                if _is_unsafe_or_private_host(final_host) or (
+                    restrict_hosts and not _host_is_allowed(final_host)
+                ):
                     print("IMAGE DEBUG: redirect host tidak diizinkan.")
                     return None
 
@@ -792,16 +830,15 @@ def resolve_product_image_reference(
     affiliate_url: str | None = None,
     existing_image_url: str | None = None,
     category: str | None = None,
+    shop_name: str | None = None,
+    catalog_id: str | None = None,
 ) -> dict:
     """
     Urutan pencarian:
-    1. Gambar existing di Supabase.
-    2. Metadata dan referensi gambar HTML Shopee.
-    3. JSON-LD halaman produk.
-    4. Google CSE jika secara eksplisit diaktifkan.
-    5. Upload manual / katalog resmi sebagai fallback pengguna.
-
-    Format hasil tetap kompatibel dengan Design Agent.
+    1. Gambar existing di database.
+    2. Link Shopee Affiliate (HTTP metadata / Browserless /content).
+    3. Google Custom Search JSON API (otomatis aktif bila key & cx terkonfigurasi).
+    Menyimpan URL gambar valid ke `products.image_url` (dan `affiliate_product_catalog.image_url` bila ada).
     """
 
     query = build_image_search_query(
@@ -809,10 +846,10 @@ def resolve_product_image_reference(
         category=category,
     )
 
-    # Prioritas 1: gambar existing.
     if existing_image_url:
         existing_bytes = download_and_validate_image(
-            existing_image_url
+            existing_image_url,
+            restrict_hosts=False,
         )
 
         if existing_bytes:
@@ -832,24 +869,12 @@ def resolve_product_image_reference(
 
     candidates: list[tuple[str, str]] = []
 
-    # Prioritas 2 dan 3: metadata, HTML, JSON-LD.
-    for image_url in _extract_product_images_from_url(
-        affiliate_url
-    ):
-        candidates.append(
-            (image_url, "affiliate_html")
-        )
+    for image_url in _extract_product_images_from_url(affiliate_url):
+        candidates.append((image_url, "affiliate_html"))
 
-    # Prioritas 4: Google CSE opsional.
-    for image_url in search_google_cse_images(
-        query,
-        num=5,
-    ):
-        candidates.append(
-            (image_url, "google_cse")
-        )
+    for image_url in search_google_cse_images(query, num=5, shop_name=shop_name):
+        candidates.append((image_url, "google_cse"))
 
-    # Validasi setiap kandidat.
     seen = set()
 
     for candidate_url, source in candidates:
@@ -859,36 +884,32 @@ def resolve_product_image_reference(
         seen.add(candidate_url)
 
         image_bytes = download_and_validate_image(
-            candidate_url
+            candidate_url,
+            restrict_hosts=(source == "affiliate_html"),
         )
 
         if not image_bytes:
-            print(
-                "Kandidat gambar tidak valid:",
-                source,
-            )
+            print("Kandidat gambar tidak valid:", source)
             continue
 
-        # Simpan gambar valid ke Supabase.
-        if client is not None and product_id:
-            try:
-                client.table("products").update(
-                    {"image_url": candidate_url}
-                ).eq(
-                    "id",
-                    str(product_id),
-                ).execute()
+        if client is not None:
+            if product_id:
+                try:
+                    client.table("products").update(
+                        {"image_url": candidate_url}
+                    ).eq("id", str(product_id)).execute()
+                except Exception as exc:
+                    print("Gagal menyimpan products.image_url:", str(exc)[:200])
 
-            except Exception as exc:
-                print(
-                    "Gagal menyimpan products.image_url:",
-                    str(exc)[:200],
-                )
+            if catalog_id:
+                try:
+                    client.table("affiliate_product_catalog").update(
+                        {"image_url": candidate_url}
+                    ).eq("id", str(catalog_id)).execute()
+                except Exception as exc:
+                    print("Gagal menyimpan catalog.image_url:", str(exc)[:200])
 
-        print(
-            "Gambar produk ditemukan:",
-            source,
-        )
+        print("Gambar produk ditemukan:", source)
 
         return {
             "image_url": candidate_url,
@@ -897,14 +918,102 @@ def resolve_product_image_reference(
             "search_query": query,
         }
 
-    print(
-        "Gambar produk belum ditemukan:",
-        product_name,
-    )
+    print("Gambar produk belum ditemukan:", product_name)
 
     return {
         "image_url": None,
         "image_bytes": None,
         "source": "none",
         "search_query": query,
+    }
+
+
+def backfill_missing_product_images(
+    limit: int = 10,
+    include_catalog: bool = True,
+) -> dict:
+    """
+    Mengisi otomatis kolom `image_url` yang masih NULL pada tabel `products`
+    (dan opsional `affiliate_product_catalog`) berdasarkan `affiliate_url` & nama produk.
+    """
+    from app.services.database import db
+
+    client = db()
+    updated_products = []
+    updated_catalog = []
+    failed = []
+
+    prod_rows = (
+        client.table("products")
+        .select("*")
+        .is_("image_url", "null")
+        .limit(max(1, limit))
+        .execute()
+    ).data or []
+
+    for prod in prod_rows:
+        res = resolve_product_image_reference(
+            client=client,
+            product_id=str(prod["id"]),
+            product_name=prod.get("name") or "",
+            affiliate_url=prod.get("affiliate_url"),
+            existing_image_url=None,
+            category=prod.get("category"),
+        )
+        if res.get("image_url"):
+            updated_products.append({
+                "id": prod["id"],
+                "name": prod.get("name"),
+                "image_url": res["image_url"],
+                "source": res.get("source"),
+            })
+            if prod.get("affiliate_url"):
+                try:
+                    client.table("affiliate_product_catalog").update(
+                        {"image_url": res["image_url"]}
+                    ).eq("affiliate_url", prod["affiliate_url"]).execute()
+                except Exception:
+                    pass
+        else:
+            failed.append({"table": "products", "id": prod["id"], "name": prod.get("name")})
+
+    if include_catalog and len(updated_products) < limit:
+        remaining = max(1, limit - len(updated_products))
+        cat_rows = (
+            client.table("affiliate_product_catalog")
+            .select("*")
+            .is_("image_url", "null")
+            .limit(remaining)
+            .execute()
+        ).data or []
+
+        for cat in cat_rows:
+            res = resolve_product_image_reference(
+                client=client,
+                product_id=str(cat["imported_product_id"]) if cat.get("imported_product_id") else None,
+                product_name=cat.get("name") or "",
+                affiliate_url=cat.get("affiliate_url"),
+                existing_image_url=None,
+                category=cat.get("category"),
+                shop_name=cat.get("shop_name"),
+                catalog_id=str(cat["id"]),
+            )
+            if res.get("image_url"):
+                updated_catalog.append({
+                    "id": cat["id"],
+                    "name": cat.get("name"),
+                    "image_url": res["image_url"],
+                    "source": res.get("source"),
+                })
+            else:
+                failed.append({"table": "affiliate_product_catalog", "id": cat["id"], "name": cat.get("name")})
+
+    return {
+        "success": True,
+        "updated_products_count": len(updated_products),
+        "updated_catalog_count": len(updated_catalog),
+        "failed_count": len(failed),
+        "updated_products": updated_products,
+        "updated_catalog": updated_catalog,
+        "failed": failed,
     }

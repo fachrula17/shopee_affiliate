@@ -339,13 +339,26 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
         }
 
         class _FakeHTTPResp:
-            def __init__(self, status_code=200, json_data=None, content=b"", headers=None):
+            def __init__(self, status_code=200, json_data=None, content=b"", headers=None, host="down-id.img.susercontent.com"):
                 self.status_code = status_code
                 self._json = json_data
                 self.content = content
                 self.headers = headers or {}
                 self.text = ""
-                self.url = "https://example.com"
+                self.url = SimpleNamespace(host=host)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __str__(self):
+                return f"https://{self.url.host}/"
+
+            def iter_bytes(self):
+                if self.content:
+                    yield self.content
 
             def raise_for_status(self):
                 if self.status_code >= 400:
@@ -371,8 +384,18 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
                     return _FakeHTTPResp(
                         content=valid_jpeg_bytes,
                         headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
                     )
-                return _FakeHTTPResp(status_code=404)
+                return _FakeHTTPResp(status_code=404, host="s.shopee.co.id")
+
+            def stream(self, _method, url, **_kwargs):
+                if "susercontent.com" in url:
+                    return _FakeHTTPResp(
+                        content=valid_jpeg_bytes,
+                        headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
+                    )
+                return _FakeHTTPResp(status_code=404, host="example.com")
 
         product_id = str(uuid4())
         store = {
@@ -389,7 +412,12 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
 
         with patch.dict(
             os.environ,
-            {"GOOGLE_CSE_API_KEY": "cse-key", "GOOGLE_CSE_CX": "cse-cx"},
+            {
+                "GOOGLE_CSE_API_KEY": "cse-key",
+                "GOOGLE_CSE_CX": "cse-cx",
+                "ENABLE_GOOGLE_CSE": "",
+                "BROWSERLESS_TOKEN": "",
+            },
         ), patch("app.services.product_image_finder.httpx.Client", _FakeHTTPClient):
             ref = product_image_finder.resolve_product_image_reference(
                 client=fake_db,
@@ -541,13 +569,26 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
         }
 
         class _FakeHTTPResp:
-            def __init__(self, status_code=200, json_data=None, content=b"", headers=None):
+            def __init__(self, status_code=200, json_data=None, content=b"", headers=None, host="down-id.img.susercontent.com"):
                 self.status_code = status_code
                 self._json = json_data
                 self.content = content
                 self.headers = headers or {}
                 self.text = ""
-                self.url = "https://example.com"
+                self.url = SimpleNamespace(host=host)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __str__(self):
+                return f"https://{self.url.host}/"
+
+            def iter_bytes(self):
+                if self.content:
+                    yield self.content
 
             def raise_for_status(self):
                 if self.status_code >= 400:
@@ -573,8 +614,18 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
                     return _FakeHTTPResp(
                         content=valid_jpeg_bytes,
                         headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
                     )
-                return _FakeHTTPResp(status_code=404)
+                return _FakeHTTPResp(status_code=404, host="s.shopee.co.id")
+
+            def stream(self, _method, url, **_kwargs):
+                if "susercontent.com" in url:
+                    return _FakeHTTPResp(
+                        content=valid_jpeg_bytes,
+                        headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
+                    )
+                return _FakeHTTPResp(status_code=404, host="example.com")
 
         product_id = str(uuid4())
         store = {
@@ -591,7 +642,12 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
 
         with patch.dict(
             os.environ,
-            {"GOOGLE_CSE_API_KEY": "cse-key", "GOOGLE_CSE_CX": "cse-cx"},
+            {
+                "GOOGLE_CSE_API_KEY": "cse-key",
+                "GOOGLE_CSE_CX": "cse-cx",
+                "ENABLE_GOOGLE_CSE": "",
+                "BROWSERLESS_TOKEN": "",
+            },
         ), patch("app.services.product_image_finder.httpx.Client", _FakeHTTPClient):
             ref = product_image_finder.resolve_product_image_reference(
                 client=fake_db,

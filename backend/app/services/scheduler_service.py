@@ -12,6 +12,7 @@ from app.integrations.telegram_service import (
 from app.integrations.threads_publisher import publish_approved_threads_jobs
 from app.services.affiliate_catalog_service import select_catalog_batch
 from app.services.database import db
+from app.services.product_image_finder import resolve_product_image_reference
 from app.services.orchestrator import (
     run_sequential_workflow,
     run_sequential_workflow_background,
@@ -87,6 +88,26 @@ def run_research_approval_slot(
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     notifications_sent = 0
     notification_errors = []
+
+    # Pre-resolve image_url per link Shopee affiliate untuk 3 produk terpilih sebelum dikirim ke Telegram
+    client = db()
+    for item in selected:
+        if not item.get("image_url"):
+            try:
+                ref = resolve_product_image_reference(
+                    client=client,
+                    product_id=item.get("imported_product_id"),
+                    product_name=item.get("name") or "",
+                    affiliate_url=item.get("affiliate_url"),
+                    existing_image_url=None,
+                    category=item.get("category"),
+                    shop_name=item.get("shop_name"),
+                    catalog_id=str(item["id"]) if item.get("id") else None,
+                )
+                if ref.get("image_url"):
+                    item["image_url"] = ref["image_url"]
+            except Exception as exc:
+                print(f"Pre-resolve gambar slot gagal untuk '{item.get('name')}': {exc}")
 
     if chat_id:
         for item in selected:
