@@ -382,6 +382,53 @@ def _extract_product_images_from_url(
 
             body = response.text[:500_000]
 
+
+            body = response.text[:500_000]
+
+            # DIAGNOSTIK HALAMAN SHOPEE
+            from html.parser import HTMLParser
+
+            class _PageTitleParser(HTMLParser):
+                def __init__(self):
+                    super().__init__()
+                    self.in_title = False
+                    self.title = []
+
+                def handle_starttag(self, tag, attrs):
+                    if tag.lower() == "title":
+                        self.in_title = True
+
+                def handle_data(self, data):
+                    if self.in_title:
+                        self.title.append(data)
+
+                def handle_endtag(self, tag):
+                    if tag.lower() == "title":
+                        self.in_title = False
+
+            title_parser = _PageTitleParser()
+            title_parser.feed(body)
+
+            print(
+                "SHOPEE PAGE TITLE:",
+                " ".join(title_parser.title)
+            )
+
+            for keyword in (
+                "enable javascript",
+                "__NEXT_DATA__",
+                "window.__",
+                "application/json",
+                "product detail",
+                "captcha",
+                "challenge",
+            ):
+                print(
+                    f"SHOPEE MARKER {keyword}:",
+                    keyword.lower() in body.lower(),
+                )
+
+
             # Diagnostik struktur data gambar Shopee
             for keyword in (
                 "susercontent",
