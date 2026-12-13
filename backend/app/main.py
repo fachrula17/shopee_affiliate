@@ -2140,24 +2140,32 @@ def browserless_test():
         f"wss://production-sfo.browserless.io?token={token}"
     )
 
+    stage = "memulai koneksi"
+
     try:
+        stage = "menghubungkan ke Browserless"
+
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(
                 ws_endpoint,
-                timeout=20000
+                timeout=30000
             )
 
             try:
-                context = browser.contexts[0]
-                page = context.new_page()
+                stage = "membuat halaman browser"
+
+                page = browser.new_page()
+
+                stage = "membuka halaman pengujian"
 
                 page.goto(
                     "https://example.com",
                     wait_until="domcontentloaded",
-                    timeout=20000
+                    timeout=30000
                 )
 
                 title = page.title()
+
                 page.close()
 
                 return {
@@ -2169,6 +2177,19 @@ def browserless_test():
 
             finally:
                 browser.close()
+
+    except Exception as exc:
+        error_message = str(exc).replace(token, "[REDACTED]")
+
+        print(
+            f"BROWSERLESS ERROR [{stage}]: "
+            f"{type(exc).__name__}: {error_message[:1000]}"
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Browserless gagal pada tahap: {stage}. Periksa Vercel Logs."
+        )
 
     except Exception:
         print("Browserless connection test failed.")
