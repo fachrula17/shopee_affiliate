@@ -51,10 +51,6 @@ def generate_text(
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
 ) -> str:
-    """
-    Layanan Gemini terpusat untuk seluruh AI Agent.
-    Retry otomatis untuk error sementara dari Gemini.
-    """
 
     api_key = os.getenv("GEMINI_API_KEY")
     model = get_gemini_model()
@@ -62,96 +58,62 @@ def generate_text(
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY belum dikonfigurasi.")
 
-    client = genai.Client(api_key=api_key)
-
-    config_kwargs = {}
-
-    if system_instruction:
-        config_kwargs["system_instruction"] = system_instruction
-
-    if response_mime_type:
-        config_kwargs["response_mime_type"] = response_mime_type
-
-    config = (
-        types.GenerateContentConfig(**config_kwargs)
-        if config_kwargs
-        else None
-    )
-
-    contents: str | list = prompt
-
-    if image_bytes:
-        contents = [
-            types.Part.from_bytes(
-                data=image_bytes,
-                mime_type=image_mime_type,
-            ),
-            prompt,
-        ]
-
-    max_attempts = 4
-
-    retryable_errors = (
-        "408",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "UNAVAILABLE",
-        "RESOURCE_EXHAUSTED",
-        "INTERNAL",
-        "DEADLINE_EXCEEDED",
-    )
-
-    last_error = None
-
-    for attempt in range(max_attempts):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-
-            result = response.text if response else None
-
-            if not result or not result.strip():
-                raise RuntimeError(
-                    "Gemini tidak menghasilkan teks."
+    try:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(
+                    attempts=5,
+                    initial_delay=1.0,
+                    max_delay=20.0,
+                    exp_base=2.0,
+                    jitter=1.0,
                 )
+            ),
+        )
 
-            return result.strip()
+        config_kwargs = {}
 
-        except Exception as e:
-            last_error = e
-            error_message = str(e).upper()
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
 
-            is_temporary_error = any(
-                code in error_message
-                for code in retryable_errors
-            )
+        if response_mime_type:
+            config_kwargs["response_mime_type"] = response_mime_type
 
-            if not is_temporary_error or attempt == max_attempts - 1:
-                break
+        config = (
+            types.GenerateContentConfig(**config_kwargs)
+            if config_kwargs
+            else None
+        )
 
-            import random
+        contents: str | list = prompt
 
-            wait_seconds = min(2 ** (attempt + 1), 20)
-            wait_seconds += random.uniform(0, 1)
+        if image_bytes:
+            contents = [
+                types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type=image_mime_type,
+                ),
+                prompt,
+            ]
 
-            print(
-                f"Gemini mengalami gangguan sementara "
-                f"({error_message[:120]}). "
-                f"Percobaan {attempt + 2}/{max_attempts} "
-                f"dalam {wait_seconds:.1f} detik."
-            )
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
 
-            time.sleep(wait_seconds)
+        result = response.text if response else None
 
-    raise RuntimeError(
-        f"Gagal menghasilkan respons Gemini: {str(last_error)}"
-    ) from last_error
+        if not result or not result.strip():
+            raise RuntimeError("Gemini tidak menghasilkan teks.")
+
+        return result.strip()
+
+    except Exception as e:
+        raise RuntimeError(
+            f"Gagal menghasilkan respons Gemini: {str(e)}"
+        ) from e
 
 
 def generate_json(
