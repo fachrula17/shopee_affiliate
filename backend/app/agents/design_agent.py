@@ -1,4 +1,3 @@
-
 import json
 import re
 from uuid import UUID
@@ -15,15 +14,6 @@ from app.services.image_storage import upload_image
 from app.services.product_image_finder import resolve_product_image_reference
 
 
-LAYOUT_ARCHITECTURES = (
-    "premium_beauty_editorial",
-    "lifestyle_split_warm",
-    "editorial_fashion_magazine",
-    "futuristic_tech_hud",
-    "cozy_home_card",
-    "creative_promo_pop",
-)
-
 PLATFORMS = ("facebook", "instagram", "threads")
 
 PLATFORM_MAPPING = {
@@ -32,25 +22,10 @@ PLATFORM_MAPPING = {
     "threads": "threads",
 }
 
-DEFAULT_PALETTES_BY_LAYOUT = {
-    "premium_beauty_editorial": [
-        "#FBF5F2", "#F2DDD5", "#9C5B51", "#2B1E1A"
-    ],
-    "lifestyle_split_warm": [
-        "#F7EFE5", "#E8D5C4", "#B85D3B", "#2D221B"
-    ],
-    "editorial_fashion_magazine": [
-        "#F4F3EF", "#E2DFD7", "#111111", "#141414"
-    ],
-    "futuristic_tech_hud": [
-        "#0A0F1E", "#131C33", "#00D4FF", "#F3F7FF"
-    ],
-    "cozy_home_card": [
-        "#F5F1E9", "#FFFFFF", "#7A8450", "#2C2E26"
-    ],
-    "creative_promo_pop": [
-        "#FFF6E5", "#FFE0B5", "#EA580C", "#1F160F"
-    ],
+DEFAULT_ASPECT_RATIOS = {
+    "facebook": "1:1",
+    "instagram": "9:16",
+    "threads": "1:1",
 }
 
 _HEX_COLOR_RE = re.compile(
@@ -58,13 +33,11 @@ _HEX_COLOR_RE = re.compile(
 )
 
 
-def _detect_image_mime_type(
-    image_bytes: bytes | None,
-) -> str:
-    """Mendeteksi MIME type berdasarkan signature file."""
+def _detect_image_mime_type(image_bytes: bytes | None) -> str:
+    """Mendeteksi MIME type berdasarkan signature gambar."""
 
     if not image_bytes:
-        return "image/jpeg"
+        return "application/octet-stream"
 
     if image_bytes.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -82,22 +55,17 @@ def _detect_image_mime_type(
     if image_bytes.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
 
-    return "image/jpeg"
+    return "application/octet-stream"
 
 
 def _validate_image_bytes(
     image_bytes: bytes | None,
     label: str,
 ) -> bytes:
-    """
-    Memastikan data benar-benar memiliki signature gambar
-    yang didukung sebelum diteruskan ke renderer.
-    """
+    """Memastikan data memiliki signature gambar yang didukung."""
 
     if not image_bytes:
-        raise RuntimeError(
-            f"{label} tidak tersedia atau kosong."
-        )
+        raise RuntimeError(f"{label} tidak tersedia atau kosong.")
 
     if not isinstance(image_bytes, bytes):
         try:
@@ -107,32 +75,16 @@ def _validate_image_bytes(
                 f"{label} bukan data gambar yang valid."
             ) from exc
 
-    valid_signatures = (
-        b"\xff\xd8\xff",
-        b"\x89PNG\r\n\x1a\n",
-        b"RIFF",
-        b"GIF87a",
-        b"GIF89a",
-    )
+    mime_type = _detect_image_mime_type(image_bytes)
 
-    if not any(
-        image_bytes.startswith(signature)
-        for signature in valid_signatures
+    if mime_type not in (
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
     ):
         raise RuntimeError(
-            f"{label} bukan file gambar JPEG, PNG, WEBP, atau GIF "
-            "yang valid."
-        )
-
-    if (
-        image_bytes.startswith(b"RIFF")
-        and (
-            len(image_bytes) < 12
-            or image_bytes[8:12] != b"WEBP"
-        )
-    ):
-        raise RuntimeError(
-            f"{label} memiliki signature RIFF tetapi bukan WEBP."
+            f"{label} bukan file gambar JPEG, PNG, WEBP, atau GIF yang valid."
         )
 
     return image_bytes
@@ -142,25 +94,20 @@ def _extract_recent_concepts(
     client,
     limit: int = 8,
 ) -> list[dict]:
-    """Mengambil konsep desain terakhir agar konsep tidak berulang."""
+    """Mengambil riwayat konsep visual agar hasil tidak monoton."""
 
     try:
         response = (
             client.table("image_assets")
-            .select(
-                "title, ai_prompt, design_data, platform, created_at"
-            )
+            .select("title, ai_prompt, design_data, platform, created_at")
             .order("created_at", desc=True)
             .limit(limit)
             .execute()
         )
-
         rows = response.data or []
 
     except Exception as exc:
-        print(
-            f"Gagal mengambil riwayat konsep desain: {str(exc)}"
-        )
+        print(f"Gagal mengambil riwayat konsep desain: {exc}")
         return []
 
     summaries = []
@@ -176,36 +123,14 @@ def _extract_recent_concepts(
         concept = str(
             design_data.get("creative_concept")
             or row.get("ai_prompt")
+            or row.get("title")
             or ""
         ).strip()
 
-        layout_arch = str(
-            design_data.get("layout_architecture")
-            or design_data.get("layout")
-            or ""
-        ).strip()
-
-        palette = (
-            design_data.get("dominant_colors")
-            or design_data.get("color_palette")
-            or []
-        )
-
-        lighting = str(
-            design_data.get("lighting") or ""
-        ).strip()
-
-        camera_angle = str(
-            design_data.get("camera_angle") or ""
-        ).strip()
-
-        signature = (
-            concept.lower(),
-            layout_arch.lower(),
-        )
-
-        if not (concept or layout_arch):
+        if not concept:
             continue
+
+        signature = concept.lower()
 
         if signature in seen:
             continue
@@ -214,16 +139,16 @@ def _extract_recent_concepts(
 
         summaries.append({
             "platform": row.get("platform"),
-            "title": row.get("title"),
-            "creative_concept": concept[:120],
-            "layout_architecture": layout_arch,
-            "dominant_colors": (
-                palette[:4]
-                if isinstance(palette, list)
-                else []
-            ),
-            "lighting": lighting,
-            "camera_angle": camera_angle,
+            "creative_concept": concept[:180],
+            "visual_style": str(
+                design_data.get("visual_style") or ""
+            )[:120],
+            "background_direction": str(
+                design_data.get("background_direction") or ""
+            )[:120],
+            "camera_angle": str(
+                design_data.get("camera_angle") or ""
+            )[:80],
         })
 
     return summaries[:5]
@@ -233,39 +158,48 @@ def _normalize_blueprint(
     blueprint: dict,
     platform_key: str,
 ) -> dict:
-    """Menjaga kelengkapan blueprint desain."""
+    """Menormalisasi data konsep visual dari Gemini."""
+
+    if not isinstance(blueprint, dict):
+        raise RuntimeError(
+            f"Blueprint {platform_key} harus berupa JSON object."
+        )
 
     normalized = dict(blueprint)
-
-    default_ratios = {
-        "facebook": "1:1",
-        "instagram": "9:16",
-        "threads": "1:1",
-    }
 
     aspect_ratio = str(
         normalized.get("aspect_ratio") or ""
     ).strip()
 
     if aspect_ratio not in ("1:1", "4:5", "9:16"):
-        aspect_ratio = default_ratios.get(
-            platform_key,
-            "1:1",
-        )
+        aspect_ratio = DEFAULT_ASPECT_RATIOS[platform_key]
 
     normalized["aspect_ratio"] = aspect_ratio
 
-    layout_arch = str(
-        normalized.get("layout_architecture")
-        or normalized.get("layout")
-        or ""
-    ).strip().lower()
+    text_fields = (
+        "creative_concept",
+        "visual_style",
+        "object_composition",
+        "background_direction",
+        "lighting",
+        "camera_angle",
+        "image_generation_prompt",
+    )
 
-    if layout_arch not in LAYOUT_ARCHITECTURES:
-        layout_arch = "lifestyle_split_warm"
+    for field in text_fields:
+        normalized[field] = str(
+            normalized.get(field) or ""
+        ).strip()
 
-    normalized["layout_architecture"] = layout_arch
-    normalized["layout"] = layout_arch
+    if not normalized["creative_concept"]:
+        normalized["creative_concept"] = (
+            f"Premium product campaign - {platform_key}"
+        )
+
+    if not normalized["image_generation_prompt"]:
+        raise RuntimeError(
+            f"image_generation_prompt {platform_key} kosong."
+        )
 
     raw_colors = (
         normalized.get("dominant_colors")
@@ -276,7 +210,7 @@ def _normalize_blueprint(
     if not isinstance(raw_colors, list):
         raw_colors = []
 
-    valid_colors = [
+    colors = [
         str(color).strip()
         for color in raw_colors
         if (
@@ -285,65 +219,19 @@ def _normalize_blueprint(
         )
     ]
 
-    fallback_palette = DEFAULT_PALETTES_BY_LAYOUT[
-        layout_arch
-    ]
+    normalized["dominant_colors"] = colors[:4]
+    normalized["color_palette"] = colors[:4]
 
-    while len(valid_colors) < 4:
-        valid_colors.append(
-            fallback_palette[len(valid_colors)]
-        )
-
-    normalized["dominant_colors"] = valid_colors[:4]
-    normalized["color_palette"] = valid_colors[:4]
-
-    if not normalized.get("creative_concept"):
-        normalized["creative_concept"] = (
-            layout_arch.replace("_", " ").title()
-        )
-
-    if not normalized.get("visual_concept"):
-        normalized["visual_concept"] = (
-            f"{normalized['creative_concept']} - "
-            f"{normalized.get('visual_style') or normalized.get('object_composition') or ''}"
-        ).strip(" -")
-
-    if not normalized.get("background_style"):
-        normalized["background_style"] = str(
-            normalized.get("background_direction")
-            or layout_arch
-        )
-
-    motifs = normalized.get("background_motifs")
-
-    if not isinstance(motifs, list):
-        normalized["background_motifs"] = [
-            "radial_glow"
-        ]
-
-    for field in (
-        "headline",
-        "supporting_text",
-        "cta",
-        "badge_text",
-        "image_generation_prompt",
-    ):
-        value = normalized.get(field)
-
-        if value is None:
-            normalized[field] = ""
-        else:
-            normalized[field] = str(value).strip()
-
-    if not normalized["headline"]:
-        raise RuntimeError(
-            f"Headline blueprint {platform_key} kosong."
-        )
-
-    if not normalized["image_generation_prompt"]:
-        raise RuntimeError(
-            f"image_generation_prompt {platform_key} kosong."
-        )
+    # Field berikut dipertahankan untuk kompatibilitas
+    # dengan data desain lama dan komponen aplikasi lain.
+    normalized["headline"] = ""
+    normalized["supporting_text"] = ""
+    normalized["cta"] = ""
+    normalized["badge_text"] = ""
+    normalized["typography_style"] = "none"
+    normalized["promo_layout"] = "none"
+    normalized["layout_architecture"] = "full_bleed_gemini"
+    normalized["layout"] = "full_bleed_gemini"
 
     return normalized
 
@@ -354,10 +242,10 @@ def _build_revision_instruction(
     """Membuat instruksi revisi dari Quality Agent."""
 
     if not revision_context:
-        return """
-Tidak ada instruksi revisi khusus.
-Buat desain berdasarkan hasil Research dan Copywriter.
-"""
+        return (
+            "Tidak ada instruksi revisi khusus. "
+            "Buat visual terbaik berdasarkan data produk dan research."
+        )
 
     if not isinstance(revision_context, dict):
         raise RuntimeError(
@@ -388,20 +276,17 @@ Buat desain berdasarkan hasil Research dan Copywriter.
 DESIGN REVISION REQUEST DARI QUALITY AGENT
 
 Alasan revisi:
-{reason or "Perbaiki kualitas desain sesuai hasil pemeriksaan QA."}
+{reason or "Perbaiki kualitas visual sesuai hasil pemeriksaan QA."}
 
 Bagian yang harus diperbaiki:
 {json.dumps(clean_sections, ensure_ascii=False)}
 
-ATURAN REVISI:
-- Fokus pada bagian yang disebutkan Quality Agent.
-- Periksa kembali kesesuaian desain dengan hasil Research.
-- Jangan mengubah fakta produk yang sudah terverifikasi.
-- Jangan menambahkan klaim, harga, diskon, atau spesifikasi fiktif.
-- Pertahankan bagian yang sudah benar dan tidak diminta untuk diubah.
-- Jika revisi menyangkut informasi produk, gunakan hanya data terverifikasi.
-- Hasil akhir tetap harus menyediakan blueprint Facebook, Instagram,
-  dan Threads.
+Aturan:
+- Perbaiki kualitas visual berdasarkan catatan QA.
+- Jangan mengubah identitas produk.
+- Jangan menambahkan fakta atau fitur produk yang tidak terverifikasi.
+- Hasil akhir tetap berupa gambar penuh tanpa teks atau elemen promosi.
+- Pertahankan bagian visual yang sudah benar.
 """
 
 
@@ -409,59 +294,126 @@ def _build_image_generation_prompt(
     blueprint: dict,
     product_name: str,
 ) -> str:
-    """Membangun prompt visual produk berdasarkan blueprint."""
+    """Membuat prompt agar Gemini menghasilkan gambar final utuh."""
 
     model_prompt = str(
         blueprint.get("image_generation_prompt") or ""
     ).strip()
 
-    return f"""
-Create a high-quality commercial product photograph.
+    concept = str(
+        blueprint.get("creative_concept") or ""
+    ).strip()
 
-PRODUCT IDENTITY:
+    visual_style = str(
+        blueprint.get("visual_style") or ""
+    ).strip()
+
+    composition = str(
+        blueprint.get("object_composition") or ""
+    ).strip()
+
+    background = str(
+        blueprint.get("background_direction") or ""
+    ).strip()
+
+    lighting = str(
+        blueprint.get("lighting") or ""
+    ).strip()
+
+    camera_angle = str(
+        blueprint.get("camera_angle") or ""
+    ).strip()
+
+    colors = blueprint.get("dominant_colors") or []
+
+    return f"""
+You are a senior commercial advertising photographer and visual art director.
+
+Create ONE complete, polished, premium commercial campaign IMAGE.
+The generated image itself is the final deliverable. Do not create a
+design template, poster layout, social media mockup, or graphic composition.
+
+PRODUCT:
 {product_name}
 
 CREATIVE CONCEPT:
-{blueprint.get("creative_concept", "")}
+{concept}
 
-VISUAL STYLE:
-{blueprint.get("visual_style", "")}
-
-BACKGROUND DIRECTION:
-{blueprint.get("background_direction", "")}
+ART DIRECTION:
+{visual_style}
 
 OBJECT COMPOSITION:
-{blueprint.get("object_composition", "")}
+{composition}
+
+BACKGROUND:
+{background}
 
 LIGHTING:
-{blueprint.get("lighting", "")}
+{lighting}
 
 CAMERA ANGLE:
-{blueprint.get("camera_angle", "")}
+{camera_angle}
 
-COLOR PALETTE:
-{json.dumps(blueprint.get("dominant_colors", []), ensure_ascii=False)}
+COLOR DIRECTION:
+{json.dumps(colors, ensure_ascii=False)}
 
-ART DIRECTOR VISUAL INSTRUCTION:
+ADDITIONAL VISUAL DIRECTION:
 {model_prompt}
 
-PRODUCT PRESERVATION:
-- Use the supplied reference image to identify the actual product.
-- Preserve the recognizable product identity.
-- Preserve the product's shape, color, material, pattern,
-  proportions, and important visible details.
-- Do not replace the product with another product.
-- Do not invent product features or accessories.
-- Do not alter the product into a different model.
-- Do not copy the original photograph composition.
-- Create a completely new commercial photography environment.
-- Make the product the main visual subject.
-- Keep the complete product clearly visible.
-- Avoid cropping important parts of the product.
-- Do not include text, letters, numbers, logos, or watermarks.
-- Do not include promotional badges or typography.
+REFERENCE IMAGE RULES:
+- The attached image is the product identity reference.
+- Recreate the same recognizable physical product.
+- Preserve its shape, proportions, color, material, texture, pattern,
+  components, and visible product details as accurately as possible.
+- Do not substitute it with a similar-looking product.
+- Do not invent accessories or product features.
+- Do not redesign the product.
+- The reference photo is for product identity only.
+- Create a new photographic environment and a new composition.
+- Do not simply reproduce the original reference-photo background.
 
-Generate the product visual only.
+IMAGE COMPOSITION:
+- Create a visually rich, premium, professionally art-directed image.
+- The product must be the clear main subject.
+- Use realistic commercial photography, natural shadows,
+  believable reflections, and coherent lighting.
+- Use depth, environment, and composition to create visual interest.
+- Make the image feel like a real premium product campaign.
+- Use the entire canvas edge to edge.
+- The image must be complete and visually balanced.
+- Keep important product details visible.
+- Do not leave empty placeholder areas for text.
+
+ABSOLUTELY FORBIDDEN:
+- No text.
+- No letters.
+- No numbers.
+- No typography.
+- No headline.
+- No caption.
+- No slogan.
+- No CTA.
+- No button.
+- No link.
+- No price.
+- No discount.
+- No promotional badge.
+- No sticker.
+- No added logo.
+- No watermark.
+- No border.
+- No frame.
+- No card layout.
+- No collage.
+- No social media interface.
+- No mockup.
+- No split-screen template.
+- No graphic overlay.
+
+OUTPUT:
+A single full-bleed commercial product campaign image.
+The image must fill the entire canvas.
+Do not return a description. Generate the image only.
 """
 
 
@@ -471,27 +423,23 @@ def _generate_product_visual(
     product_image_bytes: bytes,
     product_image_mime_type: str,
     platform: str,
-) -> tuple[bytes, str]:
+) -> bytes:
     """
-    Membuat visual produk dengan Gemini.
+    Membuat gambar final menggunakan Gemini.
 
-    Jika Gemini tidak tersedia atau gagal, gunakan foto
-    produk asli sebagai fallback.
+    Tidak menggunakan foto Shopee sebagai fallback.
+    Jika Gemini gagal, proses harus dihentikan agar foto referensi
+    tidak keliru dianggap sebagai hasil desain final.
     """
 
-    image_generation_prompt = (
-        _build_image_generation_prompt(
-            blueprint=blueprint,
-            product_name=product_name,
-        )
+    prompt = _build_image_generation_prompt(
+        blueprint=blueprint,
+        product_name=product_name,
     )
 
-    ai_product_visual_bytes = None
-    visual_source = "original_product_image"
-
     try:
-        ai_product_visual_bytes = generate_image(
-            prompt=image_generation_prompt,
+        generated_bytes = generate_image(
+            prompt=prompt,
             aspect_ratio=str(
                 blueprint.get("aspect_ratio") or "1:1"
             ),
@@ -499,55 +447,35 @@ def _generate_product_visual(
             reference_image_mime_type=product_image_mime_type,
         )
 
-    except Exception as image_error:
-        print(
-            f"Gemini Image Gen gagal untuk {platform}: "
-            f"{str(image_error)[:250]}"
+    except Exception as exc:
+        raise RuntimeError(
+            f"Gemini gagal membuat gambar final untuk {platform}: "
+            f"{str(exc)[:300]}"
+        ) from exc
+
+    if not generated_bytes:
+        raise RuntimeError(
+            f"Gemini tidak menghasilkan gambar untuk {platform}. "
+            "Periksa API key, ENABLE_GEMINI_IMAGE_GEN, kuota, "
+            "dan konfigurasi model Gemini Image."
         )
 
-    if ai_product_visual_bytes:
-        try:
-            ai_product_visual_bytes = _validate_image_bytes(
-                ai_product_visual_bytes,
-                f"Visual produk Gemini untuk {platform}",
-            )
-
-            visual_source = "gemini_generated"
-
-        except Exception as validation_error:
-            print(
-                f"Visual Gemini tidak valid untuk {platform}: "
-                f"{str(validation_error)}"
-            )
-
-            ai_product_visual_bytes = None
-
-    if not ai_product_visual_bytes:
-        print(
-            f"Gemini tidak tersedia untuk {platform}. "
-            "Menggunakan foto produk asli dari Shopee."
-        )
-
-        ai_product_visual_bytes = product_image_bytes
-        visual_source = "original_product_image"
-
-    ai_product_visual_bytes = _validate_image_bytes(
-        ai_product_visual_bytes,
-        f"Visual produk final untuk {platform}",
+    generated_bytes = _validate_image_bytes(
+        generated_bytes,
+        f"Gambar final Gemini untuk {platform}",
     )
 
-    visual_mime_type = _detect_image_mime_type(
-        ai_product_visual_bytes
+    generated_mime_type = _detect_image_mime_type(
+        generated_bytes
     )
 
     print(
-        f"Visual produk siap: {platform} | "
-        f"source={visual_source} | "
-        f"mime={visual_mime_type} | "
-        f"bytes={len(ai_product_visual_bytes)}"
+        f"Gambar final Gemini siap: {platform} | "
+        f"mime={generated_mime_type} | "
+        f"bytes={len(generated_bytes)}"
     )
 
-    return ai_product_visual_bytes, visual_source
+    return generated_bytes
 
 
 def run_design_agent(
@@ -560,11 +488,11 @@ def run_design_agent(
     1. Membaca hasil Research dan Copywriter.
     2. Membaca instruksi revisi Quality Agent.
     3. Mengambil foto referensi produk.
-    4. Membuat tiga blueprint desain.
-    5. Membuat visual produk dengan Gemini atau fallback.
-    6. Merender desain.
-    7. Mengunggah desain ke storage.
-    8. Menandai task selesai setelah ketiga aset berhasil.
+    4. Membuat tiga konsep visual.
+    5. Membuat gambar final penuh dengan Gemini.
+    6. Menyimpan gambar tanpa overlay atau komposisi Pillow.
+    7. Mengunggah gambar ke storage.
+    8. Menandai task selesai setelah semua aset berhasil.
     """
 
     client = db()
@@ -590,9 +518,7 @@ def run_design_agent(
         run_data = run_response.data
 
         if not run_data:
-            raise RuntimeError(
-                "Agent run tidak ditemukan."
-            )
+            raise RuntimeError("Agent run tidak ditemukan.")
 
         product_id = run_data.get("product_id")
 
@@ -616,9 +542,7 @@ def run_design_agent(
         )
 
         if not prod_resp.data:
-            raise RuntimeError(
-                "Data produk tidak ditemukan."
-            )
+            raise RuntimeError("Data produk tidak ditemukan.")
 
         product_details = prod_resp.data[0]
 
@@ -631,9 +555,7 @@ def run_design_agent(
                 "Nama produk tidak tersedia."
             )
 
-        product_image_url = product_details.get(
-            "image_url"
-        )
+        product_image_url = product_details.get("image_url")
 
         # --------------------------------------------------
         # 3. AMBIL TASK RESEARCH, COPYWRITER, DAN DESIGN
@@ -650,8 +572,7 @@ def run_design_agent(
 
         research_task = next(
             (
-                task
-                for task in tasks
+                task for task in tasks
                 if task.get("agent_name") == "research"
                 and task.get("status") == "done"
             ),
@@ -660,8 +581,7 @@ def run_design_agent(
 
         copywriter_task = next(
             (
-                task
-                for task in tasks
+                task for task in tasks
                 if task.get("agent_name") == "copywriter"
                 and task.get("status") == "done"
             ),
@@ -670,8 +590,7 @@ def run_design_agent(
 
         design_task = next(
             (
-                task
-                for task in tasks
+                task for task in tasks
                 if task.get("agent_name") == "design"
             ),
             None,
@@ -701,13 +620,8 @@ def run_design_agent(
             "design",
         )
 
-        research_data = (
-            research_task.get("output_data") or {}
-        )
-
-        copywriter_data = (
-            copywriter_task.get("output_data") or {}
-        )
+        research_data = research_task.get("output_data") or {}
+        copywriter_data = copywriter_task.get("output_data") or {}
 
         if not isinstance(research_data, dict):
             raise RuntimeError(
@@ -720,7 +634,7 @@ def run_design_agent(
             )
 
         # --------------------------------------------------
-        # 4. AMBIL RIWAYAT KONSEP DESAIN
+        # 4. AMBIL RIWAYAT KONSEP VISUAL
         # --------------------------------------------------
 
         previous_concepts = _extract_recent_concepts(
@@ -729,7 +643,7 @@ def run_design_agent(
         )
 
         # --------------------------------------------------
-        # 5. CARI FOTO PRODUK
+        # 5. CARI FOTO REFERENSI PRODUK
         # --------------------------------------------------
 
         image_ref = resolve_product_image_reference(
@@ -756,131 +670,86 @@ def run_design_agent(
             "Foto referensi produk",
         )
 
-        product_image_mime_type = (
-            _detect_image_mime_type(
-                product_image_bytes
-            )
+        product_image_mime_type = _detect_image_mime_type(
+            product_image_bytes
         )
 
         product_details["image_url"] = product_image_url
 
         print(
-            f"Foto referensi produk berhasil ditemukan: {product_name}"
+            f"Foto referensi produk siap digunakan: {product_name}"
         )
 
         # --------------------------------------------------
-        # 6. BUAT BLUEPRINT DESAIN
+        # 6. BUAT TIGA KONSEP VISUAL
         # --------------------------------------------------
-
-        vision_note = """
-Foto referensi produk asli dilampirkan.
-Analisis bentuk, warna, material, pola, proporsi,
-dan detail produk secara teliti.
-Jangan mengubah identitas produk.
-"""
 
         prompt = f"""
 Kamu adalah Autonomous Creative Art Director
-dan Design Agent untuk sistem Shopee Affiliate.
+untuk kampanye visual produk e-commerce premium.
 
-Tugasmu membuat tiga konsep desain komersial
-yang berbeda, kreatif, dan tidak mengulang konsep sebelumnya.
+Buat tiga konsep visual yang berbeda untuk produk yang sama.
+Setiap konsep akan digunakan Gemini Image untuk menghasilkan
+SATU GAMBAR FINAL PENUH.
 
-DATA PRODUK TERVERIFIKASI:
+DATA PRODUK:
 {json.dumps(product_details, ensure_ascii=False)}
 
-PANDUAN REFERENSI VISUAL:
-{vision_note}
-
-INFORMASI RESEARCH:
+DATA RESEARCH:
 {json.dumps(research_data, ensure_ascii=False)}
 
-KONTEN COPYWRITER:
+DATA COPYWRITER (HANYA SEBAGAI KONTEKS PRODUK):
 {json.dumps(copywriter_data, ensure_ascii=False)}
 
-RIWAYAT KONSEP DESAIN:
+RIWAYAT KONSEP VISUAL:
 {json.dumps(previous_concepts, ensure_ascii=False)}
 
 INSTRUKSI REVISI:
 {revision_instruction}
 
-PANDUAN INSPIRASI:
-- Skincare / Kecantikan / Kosmetik:
-  premium_beauty_editorial
-- Peralatan dapur / Masak / Minuman:
-  lifestyle_split_warm
-- Fashion / Pakaian / Tas / Sepatu:
-  editorial_fashion_magazine
-- Elektronik / Gadget / Audio:
-  futuristic_tech_hud
-- Perlengkapan rumah / Dekorasi:
-  cozy_home_card
-- Produk kebutuhan harian:
-  creative_promo_pop
+ARAH KREATIF:
+Pilih pendekatan visual yang paling cocok dengan produk.
+Jangan memaksakan semua produk menggunakan gaya yang sama.
 
-BUAT TIGA DESAIN TERPISAH:
+Contoh pendekatan:
+- Premium product focus: fotografi produk premium,
+  pencahayaan studio, material dan detail produk menonjol.
+- Lifestyle campaign: produk berada dalam lingkungan
+  penggunaan yang masuk akal dan terlihat natural.
+- Editorial fashion: fotografi editorial dengan komposisi
+  artistik dan karakter visual kuat.
+- Modern technology: fotografi teknologi yang bersih,
+  futuristik, dan realistis.
+- Warm home living: suasana rumah yang hangat dan natural.
+- Minimal luxury: komposisi sederhana, elegan, dan berkelas.
 
-1. Facebook: rasio 1:1.
-2. Instagram Story: rasio 9:16.
-3. Threads: rasio 1:1.
+TIGA OUTPUT:
+1. facebook: aspect_ratio 1:1.
+2. instagram: aspect_ratio 9:16.
+3. threads: aspect_ratio 1:1.
 
-SETIAP PLATFORM HARUS MEMILIKI:
-- Creative concept yang berbeda.
-- Komposisi objek yang berbeda.
-- Arah background yang berbeda.
-- Penempatan produk yang berbeda.
-- Sudut kamera yang sesuai.
-- Kombinasi warna yang sesuai.
-- Hierarki visual yang berbeda.
-- Karakter desain yang tidak sekadar mengganti ukuran.
+Setiap platform harus mempunyai:
+- creative_concept berbeda.
+- visual_style berbeda.
+- object_composition berbeda.
+- background_direction berbeda.
+- lighting sesuai konsep.
+- camera_angle sesuai produk.
+- image_generation_prompt yang rinci dan spesifik.
 
-Jangan hanya memindahkan posisi headline.
-Buat pendekatan visual yang benar-benar berbeda.
-
-Tentukan:
-1. object_composition
-2. dominant_colors: empat warna hex.
-3. background_direction
-4. background_motifs
-5. lighting
-6. camera_angle
-7. typography_style
-8. visual_style
-9. promo_layout
-10. layout_architecture
-
-Pilihan background_motifs:
-radial_glow, arch_frame, bokeh_orbs, diagonal_beams,
-grid_lines, organic_waves, confetti_shapes, minimal_frames.
-
-Pilihan lighting:
-soft_studio_rim, warm_golden_sunbeam, neon_cyber_glow,
-high_key_bright, diffused_editorial.
-
-Pilihan camera_angle:
-eye_level_hero, flatlay_top_down, 45_degree_three_quarter,
-low_angle_monumental, macro_detail_crop.
-
-Pilihan typography_style:
-editorial_bold, clean_modern, tech_condensed,
-playful_pop, serif_luxury.
-
-Pilihan layout_architecture:
-{json.dumps(LAYOUT_ARCHITECTURES)}
-
-KETENTUAN:
-- Gunakan hanya fakta produk terverifikasi.
-- Jangan mengarang harga, diskon, atau spesifikasi.
-- Jangan membuat klaim medis atau klaim berlebihan.
-- Copy harus natural dan soft-selling.
-- Badge text harus singkat dan tidak fiktif.
-- image_generation_prompt harus berbahasa Inggris.
-- image_generation_prompt menjelaskan visual produk,
-  pencahayaan, komposisi, dan lingkungan.
-- image_generation_prompt tidak boleh meminta teks,
-  huruf, angka, logo, atau watermark.
-- Jangan mengulang konsep desain sebelumnya.
-- Pertahankan bagian yang benar jika sedang revisi.
+ATURAN PENTING:
+- Output hanya untuk arahan visual gambar.
+- Jangan membuat headline atau copywriting.
+- Jangan meminta Gemini menambahkan tulisan.
+- Jangan meminta CTA, badge, harga, diskon, atau tombol.
+- Jangan meminta logo atau watermark tambahan.
+- Jangan mengarang spesifikasi produk.
+- Jangan membuat properti atau aksesori yang tidak relevan.
+- Pertahankan identitas produk berdasarkan foto referensi.
+- Hindari konsep yang sama dengan riwayat sebelumnya.
+- image_generation_prompt wajib berbahasa Inggris.
+- image_generation_prompt harus menjelaskan hasil fotografi final,
+  bukan menjelaskan layout poster atau desain template.
 
 KELUARKAN JSON VALID:
 
@@ -888,88 +757,51 @@ KELUARKAN JSON VALID:
   "facebook": {{
     "aspect_ratio": "1:1",
     "creative_concept": "",
-    "layout_architecture": "",
+    "visual_style": "",
     "object_composition": "",
-    "dominant_colors": ["#...", "#...", "#...", "#..."],
-    "color_palette": ["#...", "#...", "#...", "#..."],
     "background_direction": "",
-    "background_motifs": ["radial_glow"],
     "lighting": "",
     "camera_angle": "",
-    "typography_style": "",
-    "visual_style": "",
-    "promo_layout": "",
-    "badge_text": "",
-    "headline": "",
-    "supporting_text": "",
-    "cta": "",
-    "visual_concept": "",
-    "background_style": "",
-    "layout": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
     "image_generation_prompt": ""
   }},
   "instagram": {{
     "aspect_ratio": "9:16",
     "creative_concept": "",
-    "layout_architecture": "",
+    "visual_style": "",
     "object_composition": "",
-    "dominant_colors": ["#...", "#...", "#...", "#..."],
-    "color_palette": ["#...", "#...", "#...", "#..."],
     "background_direction": "",
-    "background_motifs": ["radial_glow"],
     "lighting": "",
     "camera_angle": "",
-    "typography_style": "",
-    "visual_style": "",
-    "promo_layout": "",
-    "badge_text": "",
-    "headline": "",
-    "supporting_text": "",
-    "cta": "",
-    "visual_concept": "",
-    "background_style": "",
-    "layout": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
     "image_generation_prompt": ""
   }},
   "threads": {{
     "aspect_ratio": "1:1",
     "creative_concept": "",
-    "layout_architecture": "",
+    "visual_style": "",
     "object_composition": "",
-    "dominant_colors": ["#...", "#...", "#...", "#..."],
-    "color_palette": ["#...", "#...", "#...", "#..."],
     "background_direction": "",
-    "background_motifs": ["radial_glow"],
     "lighting": "",
     "camera_angle": "",
-    "typography_style": "",
-    "visual_style": "",
-    "promo_layout": "",
-    "badge_text": "",
-    "headline": "",
-    "supporting_text": "",
-    "cta": "",
-    "visual_concept": "",
-    "background_style": "",
-    "layout": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
     "image_generation_prompt": ""
   }}
 }}
 """
 
         system_instruction = """
-Kamu adalah Creative Art Director senior
-untuk kampanye sosial media e-commerce.
+You are a senior commercial product photography art director.
 
-Setiap desain harus memiliki konsep visual,
-komposisi, warna, dan karakter yang berbeda.
+Create distinct, high-quality visual concepts for each platform.
+Focus only on the final photographic image.
 
-Jangan mengarang fakta, harga, diskon,
-atau spesifikasi produk.
+Never request text, typography, captions, logos, badges,
+promotional graphics, buttons, links, or watermarks.
 
-Patuhi instruksi revisi Quality Agent.
+Preserve product identity and never invent product facts.
 
-Keluarkan JSON valid tanpa markdown.
+Return valid JSON only, without markdown.
 """
 
         design_data = generate_json(
@@ -998,7 +830,7 @@ Keluarkan JSON valid tanpa markdown.
             )
 
         # --------------------------------------------------
-        # 7. PROSES VISUAL DAN SIMPAN TIGA ASET
+        # 7. GENERATE GAMBAR FINAL DAN SIMPAN TIGA ASET
         # --------------------------------------------------
 
         saved_assets = []
@@ -1007,35 +839,29 @@ Keluarkan JSON valid tanpa markdown.
             blueprint = design_data[key]
 
             print(
-                f"Memulai pembuatan visual: {platform}"
+                f"Memulai Gemini Image Generation: {platform}"
             )
 
-            # Gemini berhasil: gunakan hasil Gemini.
-            # Gemini gagal: gunakan foto Shopee asli.
-            ai_product_visual_bytes, visual_source = (
-                _generate_product_visual(
-                    blueprint=blueprint,
-                    product_name=product_name,
-                    product_image_bytes=product_image_bytes,
-                    product_image_mime_type=product_image_mime_type,
-                    platform=platform,
-                )
+            # Wajib gambar hasil Gemini.
+            # Tidak ada fallback ke foto Shopee.
+            generated_image_bytes = _generate_product_visual(
+                blueprint=blueprint,
+                product_name=product_name,
+                product_image_bytes=product_image_bytes,
+                product_image_mime_type=product_image_mime_type,
+                platform=platform,
             )
 
-            ai_product_visual_mime_type = (
-                _detect_image_mime_type(
-                    ai_product_visual_bytes
-                )
+            generated_mime_type = _detect_image_mime_type(
+                generated_image_bytes
             )
 
-            blueprint["visual_source"] = visual_source
-            blueprint["visual_source_mime_type"] = (
-                ai_product_visual_mime_type
-            )
+            blueprint["visual_source"] = "gemini_generated"
+            blueprint["visual_source_mime_type"] = generated_mime_type
+            blueprint["render_mode"] = "full_bleed_image_only"
 
             ai_summary = (
                 f"{blueprint.get('creative_concept', '')} | "
-                f"{blueprint.get('layout_architecture', '')} | "
                 f"{blueprint.get('visual_style', '')}"
             ).strip(" |")
 
@@ -1045,23 +871,19 @@ Keluarkan JSON valid tanpa markdown.
                 "platform": platform,
                 "aspect_ratio": blueprint.get(
                     "aspect_ratio",
-                    "1:1",
+                    DEFAULT_ASPECT_RATIOS[key],
                 ),
                 "title": blueprint.get(
-                    "headline",
-                    key.title(),
-                ),
-                "ai_prompt": (
-                    ai_summary
-                    or blueprint.get("visual_concept", "")
-                ),
+                    "creative_concept"
+                ) or f"Product Visual - {key.title()}",
+                "ai_prompt": ai_summary,
                 "design_data": blueprint,
                 "status": "draft",
             }
 
-            # --------------------------------------------------
-            # CARI ASET LAMA AGAR REVISI TIDAK DUPLIKASI
-            # --------------------------------------------------
+            # ----------------------------------------------
+            # CARI ASET LAMA UNTUK REVISI
+            # ----------------------------------------------
 
             existing_response = (
                 client.table("image_assets")
@@ -1071,19 +893,14 @@ Keluarkan JSON valid tanpa markdown.
                 .execute()
             )
 
-            existing_assets = (
-                existing_response.data or []
-            )
+            existing_assets = existing_response.data or []
 
             if existing_assets:
                 asset_id = existing_assets[0]["id"]
 
-                asset_response = (
-                    client.table("image_assets")
-                    .update(asset_payload)
-                    .eq("id", asset_id)
-                    .execute()
-                )
+                client.table("image_assets").update(
+                    asset_payload
+                ).eq("id", asset_id).execute()
 
             else:
                 asset_response = (
@@ -1104,14 +921,14 @@ Keluarkan JSON valid tanpa markdown.
                     f"Asset ID tidak tersedia untuk {platform}."
                 )
 
-            # --------------------------------------------------
-            # RENDER DESAIN
-            # --------------------------------------------------
+            # ----------------------------------------------
+            # SIMPAN GAMBAR GEMINI TANPA OVERLAY
+            # ----------------------------------------------
 
             local_path = render_design(
                 asset_id=UUID(str(asset_id)),
                 design_data=blueprint,
-                ai_product_visual_bytes=ai_product_visual_bytes,
+                ai_product_visual_bytes=generated_image_bytes,
             )
 
             if not local_path:
@@ -1119,9 +936,9 @@ Keluarkan JSON valid tanpa markdown.
                     f"Renderer tidak menghasilkan file untuk {platform}."
                 )
 
-            # --------------------------------------------------
+            # ----------------------------------------------
             # UPLOAD KE STORAGE
-            # --------------------------------------------------
+            # ----------------------------------------------
 
             storage_path = upload_image(
                 asset_id=asset_id,
@@ -1133,9 +950,9 @@ Keluarkan JSON valid tanpa markdown.
                     f"Upload gambar gagal untuk {platform}."
                 )
 
-            # --------------------------------------------------
+            # ----------------------------------------------
             # AMBIL DATA ASET TERBARU
-            # --------------------------------------------------
+            # ----------------------------------------------
 
             updated_asset = (
                 client.table("image_assets")
@@ -1150,13 +967,11 @@ Keluarkan JSON valid tanpa markdown.
                     f"Gagal mengambil image asset terbaru: {platform}"
                 )
 
-            saved_assets.append(
-                updated_asset.data
-            )
+            saved_assets.append(updated_asset.data)
 
             print(
                 f"Design asset selesai: {platform} | "
-                f"source={visual_source} | "
+                f"source=gemini_generated | "
                 f"{storage_path}"
             )
 
@@ -1194,8 +1009,7 @@ Keluarkan JSON valid tanpa markdown.
         )
 
         print(
-            f"Design Agent selesai. "
-            f"Total aset: {len(saved_assets)}"
+            f"Design Agent selesai. Total aset: {len(saved_assets)}"
         )
 
         return {
@@ -1208,9 +1022,7 @@ Keluarkan JSON valid tanpa markdown.
     except Exception as exc:
         error_message = str(exc)
 
-        print(
-            f"Design Agent gagal: {error_message}"
-        )
+        print(f"Design Agent gagal: {error_message}")
 
         if design_task_id:
             try:
