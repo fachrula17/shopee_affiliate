@@ -251,6 +251,14 @@ async def telegram_polling():
                         "allowed_updates": '["callback_query"]'
                     }
                 )
+                if response.status_code == 409:
+                    print(
+                        "[Telegram] 409 Conflict: ada instance lain yang sedang polling getUpdates "
+                        "(misalnya Vercel atau terminal uvicorn lain) atau webhook sedang aktif. Menunggu 10 detik..."
+                    )
+                    await asyncio.sleep(10)
+                    continue
+
                 response.raise_for_status()
 
                 result = response.json()

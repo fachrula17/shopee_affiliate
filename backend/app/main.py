@@ -113,6 +113,11 @@ product_worker_task = None
 async def start_telegram_polling():
     global telegram_polling_task, daily_scheduler_task, product_worker_task
 
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+    if is_serverless:
+        print("[Startup] Serverless environment detected: polling & background loops disabled.")
+        return
+
     enable_polling = os.getenv(
         "ENABLE_TELEGRAM_POLLING", "true"
     ).lower() == "true"
