@@ -90,6 +90,29 @@ def _valid_image_url(url: str | None) -> bool:
         return False
 
 
+def _looks_like_shopee_image_url(url: str) -> bool:
+    if not _valid_image_url(url):
+        return False
+
+    parsed = urlparse(url)
+    path = parsed.path.lower()
+
+    # CDN Shopee biasanya memakai path /file/...
+    if parsed.hostname and parsed.hostname.endswith("susercontent.com"):
+        return (
+            path.startswith("/file/")
+            and len(path.split("/")[-1]) >= 8
+        )
+
+    return bool(
+        re.search(
+            r"\.(jpg|jpeg|png|webp)(?:$|/)",
+            path,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
 class _ProductImageParser(HTMLParser):
     """Mengambil metadata dan referensi gambar dari HTML publik."""
 
@@ -242,7 +265,7 @@ def _extract_embedded_image_urls(body: str) -> list[str]:
             url = "https:" + url
 
         if (
-            _valid_image_url(url)
+            _looks_like_shopee_image_url(url)
             and url not in results
         ):
             results.append(url)
@@ -409,13 +432,19 @@ def _extract_product_images_from_url(
                 image_url = urljoin(final_url, raw_url)
 
                 if (
-                    _valid_image_url(image_url)
+                    _looks_like_shopee_image_url(image_url)
                     and image_url not in candidates
                 ):
                     candidates.append(image_url)
 
         except Exception:
             print("JSON-LD tidak dapat diproses.")
+
+    for index, candidate in enumerate(candidates, start=1):
+        print(
+            f"IMAGE CANDIDATE {index}:",
+            candidate[:300],
+        )
 
     print(
         "Jumlah kandidat gambar dari halaman:",
