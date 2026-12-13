@@ -1,3 +1,4 @@
+
 import json
 import re
 from uuid import UUID
@@ -33,7 +34,9 @@ _HEX_COLOR_RE = re.compile(
 )
 
 
-def _detect_image_mime_type(image_bytes: bytes | None) -> str:
+def _detect_image_mime_type(
+    image_bytes: bytes | None,
+) -> str:
     """Mendeteksi MIME type berdasarkan signature gambar."""
 
     if not image_bytes:
@@ -65,7 +68,9 @@ def _validate_image_bytes(
     """Memastikan data memiliki signature gambar yang didukung."""
 
     if not image_bytes:
-        raise RuntimeError(f"{label} tidak tersedia atau kosong.")
+        raise RuntimeError(
+            f"{label} tidak tersedia atau kosong."
+        )
 
     if not isinstance(image_bytes, bytes):
         try:
@@ -99,15 +104,20 @@ def _extract_recent_concepts(
     try:
         response = (
             client.table("image_assets")
-            .select("title, ai_prompt, design_data, platform, created_at")
+            .select(
+                "title, ai_prompt, design_data, platform, created_at"
+            )
             .order("created_at", desc=True)
             .limit(limit)
             .execute()
         )
+
         rows = response.data or []
 
     except Exception as exc:
-        print(f"Gagal mengambil riwayat konsep desain: {exc}")
+        print(
+            f"Gagal mengambil riwayat konsep desain: {exc}"
+        )
         return []
 
     summaries = []
@@ -222,8 +232,7 @@ def _normalize_blueprint(
     normalized["dominant_colors"] = colors[:4]
     normalized["color_palette"] = colors[:4]
 
-    # Field berikut dipertahankan untuk kompatibilitas
-    # dengan data desain lama dan komponen aplikasi lain.
+    # Field kompatibilitas dengan data desain lama.
     normalized["headline"] = ""
     normalized["supporting_text"] = ""
     normalized["cta"] = ""
@@ -294,7 +303,7 @@ def _build_image_generation_prompt(
     blueprint: dict,
     product_name: str,
 ) -> str:
-    """Membuat prompt agar Gemini menghasilkan gambar final utuh."""
+    """Membuat prompt gambar final."""
 
     model_prompt = str(
         blueprint.get("image_generation_prompt") or ""
@@ -425,11 +434,16 @@ def _generate_product_visual(
     platform: str,
 ) -> bytes:
     """
-    Membuat gambar final menggunakan Gemini.
+    Membuat gambar final menggunakan AI Image Generation.
+
+    Provider utama:
+        Gemini Image.
+
+    Provider fallback:
+        Cloudflare FLUX.2 Klein 9B.
 
     Tidak menggunakan foto Shopee sebagai fallback.
-    Jika Gemini gagal, proses harus dihentikan agar foto referensi
-    tidak keliru dianggap sebagai hasil desain final.
+    Jika kedua provider gagal, proses dihentikan.
     """
 
     prompt = _build_image_generation_prompt(
@@ -449,20 +463,21 @@ def _generate_product_visual(
 
     except Exception as exc:
         raise RuntimeError(
-            f"Gemini gagal membuat gambar final untuk {platform}: "
+            f"AI Image Generation gagal untuk {platform}: "
             f"{str(exc)[:300]}"
         ) from exc
 
     if not generated_bytes:
         raise RuntimeError(
-            f"Gemini tidak menghasilkan gambar untuk {platform}. "
-            "Periksa API key, ENABLE_GEMINI_IMAGE_GEN, kuota, "
-            "dan konfigurasi model Gemini Image."
+            f"Image Generation gagal untuk {platform}. "
+            "Gemini dan Cloudflare tidak menghasilkan gambar. "
+            "Periksa API key, kuota Gemini, Cloudflare Account ID, "
+            "API Token, dan environment variables."
         )
 
     generated_bytes = _validate_image_bytes(
         generated_bytes,
-        f"Gambar final Gemini untuk {platform}",
+        f"Gambar final AI untuk {platform}",
     )
 
     generated_mime_type = _detect_image_mime_type(
@@ -470,7 +485,7 @@ def _generate_product_visual(
     )
 
     print(
-        f"Gambar final Gemini siap: {platform} | "
+        f"Gambar final AI siap: {platform} | "
         f"mime={generated_mime_type} | "
         f"bytes={len(generated_bytes)}"
     )
@@ -489,7 +504,7 @@ def run_design_agent(
     2. Membaca instruksi revisi Quality Agent.
     3. Mengambil foto referensi produk.
     4. Membuat tiga konsep visual.
-    5. Membuat gambar final penuh dengan Gemini.
+    5. Membuat gambar final menggunakan Gemini/Cloudflare.
     6. Menyimpan gambar tanpa overlay atau komposisi Pillow.
     7. Mengunggah gambar ke storage.
     8. Menandai task selesai setelah semua aset berhasil.
@@ -518,7 +533,9 @@ def run_design_agent(
         run_data = run_response.data
 
         if not run_data:
-            raise RuntimeError("Agent run tidak ditemukan.")
+            raise RuntimeError(
+                "Agent run tidak ditemukan."
+            )
 
         product_id = run_data.get("product_id")
 
@@ -542,7 +559,9 @@ def run_design_agent(
         )
 
         if not prod_resp.data:
-            raise RuntimeError("Data produk tidak ditemukan.")
+            raise RuntimeError(
+                "Data produk tidak ditemukan."
+            )
 
         product_details = prod_resp.data[0]
 
@@ -555,10 +574,12 @@ def run_design_agent(
                 "Nama produk tidak tersedia."
             )
 
-        product_image_url = product_details.get("image_url")
+        product_image_url = product_details.get(
+            "image_url"
+        )
 
         # --------------------------------------------------
-        # 3. AMBIL TASK RESEARCH, COPYWRITER, DAN DESIGN
+        # 3. AMBIL TASK RESEARCH, COPYWRITER, DESIGN
         # --------------------------------------------------
 
         tasks_response = (
@@ -620,8 +641,13 @@ def run_design_agent(
             "design",
         )
 
-        research_data = research_task.get("output_data") or {}
-        copywriter_data = copywriter_task.get("output_data") or {}
+        research_data = research_task.get(
+            "output_data"
+        ) or {}
+
+        copywriter_data = copywriter_task.get(
+            "output_data"
+        ) or {}
 
         if not isinstance(research_data, dict):
             raise RuntimeError(
@@ -650,7 +676,9 @@ def run_design_agent(
             client=client,
             product_id=str(product_id),
             product_name=product_name,
-            affiliate_url=product_details.get("affiliate_url"),
+            affiliate_url=product_details.get(
+                "affiliate_url"
+            ),
             existing_image_url=product_image_url,
             category=product_details.get("category"),
         )
@@ -670,8 +698,10 @@ def run_design_agent(
             "Foto referensi produk",
         )
 
-        product_image_mime_type = _detect_image_mime_type(
-            product_image_bytes
+        product_image_mime_type = (
+            _detect_image_mime_type(
+                product_image_bytes
+            )
         )
 
         product_details["image_url"] = product_image_url
@@ -689,7 +719,7 @@ Kamu adalah Autonomous Creative Art Director
 untuk kampanye visual produk e-commerce premium.
 
 Buat tiga konsep visual yang berbeda untuk produk yang sama.
-Setiap konsep akan digunakan Gemini Image untuk menghasilkan
+Setiap konsep akan digunakan AI Image Generation untuk menghasilkan
 SATU GAMBAR FINAL PENUH.
 
 DATA PRODUK:
@@ -740,7 +770,7 @@ Setiap platform harus mempunyai:
 ATURAN PENTING:
 - Output hanya untuk arahan visual gambar.
 - Jangan membuat headline atau copywriting.
-- Jangan meminta Gemini menambahkan tulisan.
+- Jangan meminta AI menambahkan tulisan.
 - Jangan meminta CTA, badge, harga, diskon, atau tombol.
 - Jangan meminta logo atau watermark tambahan.
 - Jangan mengarang spesifikasi produk.
@@ -839,11 +869,13 @@ Return valid JSON only, without markdown.
             blueprint = design_data[key]
 
             print(
-                f"Memulai Gemini Image Generation: {platform}"
+                f"Memulai AI Image Generation: {platform}"
             )
 
-            # Wajib gambar hasil Gemini.
-            # Tidak ada fallback ke foto Shopee.
+            # Gemini menjadi provider utama.
+            # Cloudflare menjadi fallback melalui generate_image().
+            # Foto Shopee tidak pernah dijadikan hasil desain final.
+
             generated_image_bytes = _generate_product_visual(
                 blueprint=blueprint,
                 product_name=product_name,
@@ -852,13 +884,25 @@ Return valid JSON only, without markdown.
                 platform=platform,
             )
 
-            generated_mime_type = _detect_image_mime_type(
-                generated_image_bytes
+            generated_mime_type = (
+                _detect_image_mime_type(
+                    generated_image_bytes
+                )
             )
 
-            blueprint["visual_source"] = "gemini_generated"
-            blueprint["visual_source_mime_type"] = generated_mime_type
-            blueprint["render_mode"] = "full_bleed_image_only"
+            blueprint["visual_source"] = "ai_generated"
+
+            blueprint["visual_provider_strategy"] = (
+                "gemini_primary_cloudflare_fallback"
+            )
+
+            blueprint["visual_source_mime_type"] = (
+                generated_mime_type
+            )
+
+            blueprint["render_mode"] = (
+                "full_bleed_image_only"
+            )
 
             ai_summary = (
                 f"{blueprint.get('creative_concept', '')} | "
@@ -893,7 +937,9 @@ Return valid JSON only, without markdown.
                 .execute()
             )
 
-            existing_assets = existing_response.data or []
+            existing_assets = (
+                existing_response.data or []
+            )
 
             if existing_assets:
                 asset_id = existing_assets[0]["id"]
@@ -922,7 +968,7 @@ Return valid JSON only, without markdown.
                 )
 
             # ----------------------------------------------
-            # SIMPAN GAMBAR GEMINI TANPA OVERLAY
+            # SIMPAN GAMBAR AI TANPA OVERLAY
             # ----------------------------------------------
 
             local_path = render_design(
@@ -967,11 +1013,14 @@ Return valid JSON only, without markdown.
                     f"Gagal mengambil image asset terbaru: {platform}"
                 )
 
-            saved_assets.append(updated_asset.data)
+            saved_assets.append(
+                updated_asset.data
+            )
 
             print(
                 f"Design asset selesai: {platform} | "
-                f"source=gemini_generated | "
+                "source=ai_generated | "
+                "strategy=gemini_primary_cloudflare_fallback | "
                 f"{storage_path}"
             )
 
@@ -1022,7 +1071,9 @@ Return valid JSON only, without markdown.
     except Exception as exc:
         error_message = str(exc)
 
-        print(f"Design Agent gagal: {error_message}")
+        print(
+            f"Design Agent gagal: {error_message}"
+        )
 
         if design_task_id:
             try:
@@ -1033,6 +1084,7 @@ Return valid JSON only, without markdown.
                     error_message,
                     task_id=design_task_id,
                 )
+
             except Exception as task_error:
                 print(
                     "Gagal memperbarui status Design task: "
