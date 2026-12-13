@@ -1005,11 +1005,18 @@ def render_design(
     product_photo = None
     if product_image_bytes:
         try:
-            product_photo = Image.open(BytesIO(product_image_bytes)).convert("RGB")
+            product_photo = Image.open(
+                BytesIO(product_image_bytes)
+            ).convert("RGB")
+            print("Product photo loaded from bytes:", product_photo.size)
         except Exception:
-            product_photo = None
-    if product_photo is None:
+            print("Failed to load product_image_bytes:", str(exc))
+    if product_photo is None and product_image_url:
         product_photo = _download_product_photo(product_image_url)
+        print("Product photo loaded from URL:", product_photo is not None)
+
+    if product_photo is None:
+        print("WARNING: Product photo unavailable. Placeholder will be rendered.")
 
     layout_key = str(
         design_data.get("layout_architecture") or design_data.get("layout") or ""
