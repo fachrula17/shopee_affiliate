@@ -522,6 +522,7 @@ def search_google_cse_images(
     return results
 
 
+
 def download_and_validate_image(
     image_url: str | None,
     max_side: int = 1280,
@@ -529,16 +530,22 @@ def download_and_validate_image(
     """Mengunduh dan memvalidasi gambar sebelum digunakan renderer."""
 
     if not _valid_image_url(image_url):
+        print("IMAGE DEBUG: URL tidak lolos validasi awal.")
         return None
+
+    parsed = urlparse(str(image_url))
+    print("IMAGE DEBUG: candidate host:", parsed.hostname)
+    print("IMAGE DEBUG: candidate path:", parsed.path[:150])
 
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "image/avif,image/webp,image/apng,image/*",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Referer": "https://shopee.co.id/",
     }
 
     try:
         with httpx.Client(
-            timeout=15.0,
+            timeout=20.0,
             follow_redirects=True,
         ) as client:
             with client.stream(
@@ -547,18 +554,27 @@ def download_and_validate_image(
                 headers=headers,
             ) as response:
 
-                if response.status_code >= 400:
-                    return None
-
-                final_host = urlparse(str(response.url)).hostname
-
-                if not _host_is_allowed(final_host):
-                    print("Redirect gambar ke domain tidak diizinkan.")
-                    return None
+                print("IMAGE DEBUG: HTTP status:", response.status_code)
+                print("IMAGE DEBUG: final host:", response.url.host)
 
                 content_type = (
                     response.headers.get("content-type") or ""
                 ).lower()
+
+                print("IMAGE DEBUG: content type:", content_type)
+
+                if response.status_code >= 400:
+                    print(
+                        "IMAGE DEBUG: HTTP error:",
+                        response.status_code,
+                    )
+                    return None
+
+                final_host = response.url.host
+
+                if not _host_is_allowed(final_host):
+                    print("IMAGE DEBUG: redirect host tidak diizinkan.")
+                    return None
 
                 if (
                     content_type
@@ -567,6 +583,7 @@ def download_and_validate_image(
                         or "svg" in content_type
                     )
                 ):
+                    print("IMAGE DEBUG: respons bukan gambar.")
                     return None
 
                 chunks = []
@@ -577,17 +594,23 @@ def download_and_validate_image(
                     total_size += len(chunk)
 
                     if total_size > max_bytes:
-                        print("Ukuran gambar melebihi batas.")
+                        print("IMAGE DEBUG: ukuran melebihi 10 MB.")
                         return None
 
                     chunks.append(chunk)
 
                 raw = b"".join(chunks)
 
+                print("IMAGE DEBUG: downloaded bytes:", len(raw))
+
                 if len(raw) < 4096:
+                    print("IMAGE DEBUG: file terlalu kecil.")
                     return None
 
         with Image.open(BytesIO(raw)) as img:
+            print("IMAGE DEBUG: format:", img.format)
+            print("IMAGE DEBUG: dimensions:", img.size)
+
             img.load()
 
             width, height = img.size
@@ -597,24 +620,21 @@ def download_and_validate_image(
                 or height < 200
                 or max(width / height, height / width) > 3.2
             ):
+                print("IMAGE DEBUG: dimensi/aspect ratio ditolak.")
                 return None
 
             if img.mode in ("RGBA", "LA", "P"):
                 rgba = img.convert("RGBA")
-
                 background = Image.new(
                     "RGB",
                     rgba.size,
                     (255, 255, 255),
                 )
-
                 background.paste(
                     rgba,
                     mask=rgba.getchannel("A"),
                 )
-
                 rgb = background
-
             else:
                 rgb = img.convert("RGB")
 
@@ -632,12 +652,15 @@ def download_and_validate_image(
                 quality=90,
             )
 
+            print("IMAGE DEBUG: validasi BERHASIL.")
+
             return output.getvalue()
 
     except Exception as exc:
         print(
-            "Validasi gambar gagal:",
-            str(exc)[:200],
+            "IMAGE DEBUG: validasi gagal:",
+            type(exc).__name__,
+            str(exc)[:300],
         )
         return None
 
