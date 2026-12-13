@@ -315,11 +315,16 @@ def build_image_search_query(
     return core.strip()
 
 
+
 def _extract_product_images_from_url(
     page_url: str | None,
 ) -> list[str]:
     """
-    Mengambil kandidat gambar dari halaman produk publik.
+    Mengambil kandidat gambar dari halaman produk menggunakan
+    Browserless Content API.
+
+    Browserless menjalankan JavaScript dan mengembalikan
+    HTML hasil render browser.
 
     Sumber:
     - og:image
@@ -343,154 +348,130 @@ def _extract_product_images_from_url(
         print("Domain halaman produk tidak diizinkan.")
         return []
 
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
-    }
+    token = os.getenv("BROWSERLESS_TOKEN")
+
+    if not token:
+        print("BROWSERLESS_TOKEN belum dikonfigurasi.")
+        return []
+
+    endpoint = (
+        "https://production-sfo.browserless.io/content"
+    )
 
     try:
-        with httpx.Client(
-            timeout=12.0,
-            follow_redirects=True,
-        ) as client:
-            response = client.get(
-                str(page_url),
-                headers=headers,
-            )
+        response = httpx.post(
+            endpoint,
+            params={"token": token},
+            headers={
+                "Cache-Control": "no-cache",
+                "Content-Type": "application/json",
+            },
+            json={
+                "url": str(page_url),
 
-            if response.status_code >= 400:
-                print(
-                    "Halaman produk gagal dibaca:",
-                    response.status_code,
-                )
-                return []
+                # Tunggu halaman selesai dimuat.
+                "gotoOptions": {
+                    "waitUntil": "domcontentloaded",
+                    "timeout": 30000,
+                },
 
-            final_url = str(response.url)
-            final_host = urlparse(final_url).hostname
+                # Tunggu elemen gambar Shopee muncul.
+                "waitForSelector": {
+                    "selector": (
+                        'img[src*="susercontent.com/file/"]'
+                    ),
+                    "timeout": 12000,
+                },
 
-            if not _host_is_allowed(final_host):
-                print("Redirect halaman ke domain tidak diizinkan.")
-                return []
+                # Beri waktu gambar untuk selesai dimuat.
+                "waitForFunction": {
+                    "fn": (
+                        "() => Array.from(document.images).some("
+                        "img => img.src.includes("
+                        "'susercontent.com/file/') "
+                        "&& img.complete "
+                        "&& img.naturalWidth > 0"
+                        ")"
+                    ),
+                    "timeout": 12000,
+                },
 
-            content_type = (
-                response.headers.get("content-type") or ""
-            ).lower()
+                # Jika elemen gambar tidak muncul dalam waktu
+                # tunggu, tetap kembalikan HTML yang tersedia.
+                "bestAttempt": True,
+            },
+            timeout=60.0,
+        )
 
-            if "html" not in content_type:
-                return []
-
-            body = response.text[:500_000]
-
-
-            body = response.text[:500_000]
-
-            # DIAGNOSTIK HALAMAN SHOPEE
-            from html.parser import HTMLParser
-
-            class _PageTitleParser(HTMLParser):
-                def __init__(self):
-                    super().__init__()
-                    self.in_title = False
-                    self.title = []
-
-                def handle_starttag(self, tag, attrs):
-                    if tag.lower() == "title":
-                        self.in_title = True
-
-                def handle_data(self, data):
-                    if self.in_title:
-                        self.title.append(data)
-
-                def handle_endtag(self, tag):
-                    if tag.lower() == "title":
-                        self.in_title = False
-
-            title_parser = _PageTitleParser()
-            title_parser.feed(body)
-
+        if response.status_code >= 400:
             print(
-                "SHOPEE PAGE TITLE:",
-                " ".join(title_parser.title)
+                "Browserless gagal mengambil halaman:",
+                response.status_code,
+                response.text[:500],
             )
+            return []
 
-            for keyword in (
-                "enable javascript",
-                "__NEXT_DATA__",
-                "window.__",
-                "application/json",
-                "product detail",
-                "captcha",
-                "challenge",
-            ):
-                print(
-                    f"SHOPEE MARKER {keyword}:",
-                    keyword.lower() in body.lower(),
-                )
+        content_type = (
+            response.headers.get("content-type") or ""
+        ).lower()
 
-
-            # Diagnostik struktur data gambar Shopee
-            for keyword in (
-                "susercontent",
-                "image_id",
-                "imageId",
-                "imageUrl",
-                "image_url",
-                "item_images",
-                "itemid",
-                "item_id",
-                "image_list",
-            ):
-                print(
-                    f"SHOPEE DEBUG {keyword}:",
-                    body.lower().count(keyword.lower()),
-                )
-
-            # Tampilkan beberapa URL CDN yang ditemukan di HTML.
-            cdn_pattern = re.compile(
-                r'https?://[^"\'\s<>]*susercontent\.com[^"\'\s<>]*'
-                r'|//[^"\'\s<>]*susercontent\.com[^"\'\s<>]*',
-                re.IGNORECASE,
+        if "html" not in content_type:
+            print(
+                "Browserless tidak mengembalikan HTML:",
+                content_type,
             )
+            return []
 
-            cdn_matches = cdn_pattern.findall(body)
+        body = response.text[:500_000]
 
-            print("SHOPEE CDN URL COUNT:", len(cdn_matches))
+        # Browserless mengembalikan HTML hasil render.
+        # Gunakan URL halaman produk sebagai basis URL relatif.
+        final_url = str(page_url)
 
-            for index, value in enumerate(cdn_matches[:10], start=1):
-                print(
-                    f"SHOPEE CDN SAMPLE {index}:",
-                    value[:300],
-                )
-            print("Shopee HTTP status:", response.status_code)
-            print("Shopee final URL:", final_url)
-            print("Shopee content type:", content_type)
-            print("Shopee HTML length:", len(body))
-            print("Shopee HTML preview:", body[:500])
+        print("BROWSERLESS STATUS:", response.status_code)
+        print("BROWSERLESS HTML LENGTH:", len(body))
+        print(
+            "BROWSERLESS SHOPEE CDN COUNT:",
+            body.lower().count("susercontent.com"),
+        )
+
+    except httpx.HTTPStatusError as exc:
+        print(
+            "Browserless HTTP ERROR:",
+            exc.response.status_code,
+        )
+        return []
 
     except Exception as exc:
         print(
-            "Gagal membaca halaman produk:",
+            "Gagal mengambil HTML melalui Browserless:",
+            type(exc).__name__,
             str(exc)[:200],
         )
         return []
 
+    # Parse HTML hasil render.
     parser = _ProductImageParser()
 
     try:
         parser.feed(body)
+
     except Exception as exc:
-        print("Gagal parsing HTML:", str(exc)[:150])
+        print(
+            "Gagal parsing HTML Browserless:",
+            str(exc)[:150],
+        )
         return []
 
     candidates = []
 
-    # URL gambar yang tertanam dalam JavaScript.
+    # 1. URL gambar yang tertanam dalam HTML/JavaScript.
     for image_url in _extract_embedded_image_urls(body):
-        if image_url not in candidates:
-            candidates.append(image_url)
-            
-    # Metadata dan referensi gambar HTML.
+        if _valid_image_url(image_url):
+            if image_url not in candidates:
+                candidates.append(image_url)
+
+    # 2. Metadata dan atribut gambar HTML.
     for raw_url in parser.images:
         image_url = urljoin(final_url, raw_url)
 
@@ -498,7 +479,7 @@ def _extract_product_images_from_url(
             if image_url not in candidates:
                 candidates.append(image_url)
 
-    # JSON-LD.
+    # 3. JSON-LD.
     if parser.jsonld_content:
         try:
             jsonld = json.loads(parser.jsonld_content)
@@ -514,21 +495,50 @@ def _extract_product_images_from_url(
 
                 if (
                     _looks_like_shopee_image_url(image_url)
+                    and _valid_image_url(image_url)
                     and image_url not in candidates
                 ):
                     candidates.append(image_url)
 
-        except Exception:
-            print("JSON-LD tidak dapat diproses.")
+        except Exception as exc:
+            print(
+                "JSON-LD tidak dapat diproses:",
+                str(exc)[:150],
+            )
 
-    for index, candidate in enumerate(candidates, start=1):
+    # 4. Prioritaskan gambar asli Shopee.
+    # URL @resize_ diletakkan setelah URL asli.
+    def image_priority(image_url: str):
+        path = urlparse(image_url).path.lower()
+
+        is_shopee = _looks_like_shopee_image_url(
+            image_url
+        )
+
+        is_resized = "@resize_" in path
+
+        if is_shopee and not is_resized:
+            return 0
+
+        if is_shopee and is_resized:
+            return 1
+
+        return 2
+
+    candidates.sort(key=image_priority)
+
+    # 5. Diagnostik hasil ekstraksi.
+    for index, candidate in enumerate(
+        candidates,
+        start=1,
+    ):
         print(
             f"IMAGE CANDIDATE {index}:",
             candidate[:300],
         )
 
     print(
-        "Jumlah kandidat gambar dari halaman:",
+        "Jumlah kandidat gambar dari Browserless:",
         len(candidates),
     )
 
