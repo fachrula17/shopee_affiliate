@@ -35,6 +35,21 @@ DEFAULT_PALETTES_BY_LAYOUT = {
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 
+def _detect_image_mime_type(image_bytes: bytes | None) -> str:
+    """Deteksi MIME type gambar berdasarkan signature byte."""
+    if not image_bytes:
+        return "image/jpeg"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
+
+
 def _extract_recent_concepts(client, limit: int = 8) -> list[dict]:
     """Mengambil ringkasan konsep desain terakhir agar Gemini tidak mengulang konsep yang sama."""
     try:
@@ -129,10 +144,7 @@ def _normalize_blueprint(blueprint: dict, platform_key: str) -> dict:
 
     return normalized
 
-def run_design_agent(
-    run_id: UUID,
-    revision_context: dict | None = None,
-) -> dict:
+def run_design_agent(run_id: UUID) -> dict:
     """
     Design Agent:
     1. Membaca hasil Research dan Copywriter.
@@ -247,6 +259,7 @@ def run_design_agent(
         )
         product_image_url = image_ref.get("image_url") or product_image_url
         product_image_bytes = image_ref.get("image_bytes")
+        product_image_mime_type = _detect_image_mime_type(product_image_bytes)
         if product_image_url:
             product_details["image_url"] = product_image_url
 
@@ -275,9 +288,6 @@ Konten copywriting (soft selling):
 Riwayat konsep desain sebelumnya (DILARANG mengulang konsep, palet warna dominan, lighting, atau layout yang sama jika sudah pernah dipakai):
 {json.dumps(previous_concepts, ensure_ascii=False)}
 
-KONTEKS REVISI QUALITY AGENT:
-{json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
-
 Panduan inspirasi konsep berdasarkan kategori / karakter produk (kamu boleh berinovasi dan menyesuaikan secara kreatif):
 - Skincare / Kecantikan / Kosmetik -> Premium beauty campaign (layout_architecture: "premium_beauty_editorial")
 - Peralatan dapur / Masak / Minuman -> Lifestyle photography (layout_architecture: "lifestyle_split_warm")
@@ -304,8 +314,6 @@ Ketentuan wajib:
 - Copy pada visual (headline, badge_text, supporting_text, cta) harus soft selling, natural, memancing rasa penasaran (bukan hard-selling).
 - "badge_text": label singkat 2-4 kata non-fiktif (mis. "Favorit Banyak Orang", "Detail Bikin Penasaran", "Dipakai Tiap Hari").
 - "image_generation_prompt": deskripsi bahasa Inggris singkat untuk background studio/suasana TANPA teks/huruf apa pun.
-- Jika konteks revisi tersedia, perbaiki blueprint/platform/elemen visual yang disebut Quality Agent.
-- Pastikan hasil revisi tetap sesuai fakta riset dan copywriting terbaru.
 
 Keluarkan JSON valid sesuai skema tepat berikut:
 {{
@@ -392,6 +400,7 @@ Keluarkan JSON valid tanpa markdown.
             prompt=prompt,
             system_instruction=system_instruction,
             image_bytes=product_image_bytes,
+            image_mime_type=product_image_mime_type,
         )
 
         if not isinstance(design_data, dict):
@@ -477,19 +486,62 @@ Keluarkan JSON valid tanpa markdown.
             # Ambil ID aset yang sudah tersimpan
             asset_id = asset_response.data[0]["id"]
 
-            # Opsional: buat latar belakang visual via Gemini Image Gen jika diaktifkan & kuota tersedia
-            ai_bg_bytes = generate_image(
-                prompt=str(blueprint.get("image_generation_prompt") or ""),
+            # Buat visual produk baru dengan foto Shopee sebagai REFERENSI Gemini.
+            # Foto asli tidak akan ditempel langsung ke hasil desain.
+            image_generation_prompt = f"""
+Create a premium commercial product photograph based on the
+provided reference image. The reference image is for product
+identity only, not for copying the original photograph.
+
+CREATIVE CONCEPT:
+{blueprint.get("creative_concept", "")}
+
+VISUAL STYLE:
+{blueprint.get("visual_style", "")}
+
+BACKGROUND DIRECTION:
+{blueprint.get("background_direction", "")}
+
+OBJECT COMPOSITION:
+{blueprint.get("object_composition", "")}
+
+LIGHTING:
+{blueprint.get("lighting", "")}
+
+CAMERA ANGLE:
+{blueprint.get("camera_angle", "")}
+
+COLOR PALETTE:
+{json.dumps(blueprint.get("dominant_colors", []), ensure_ascii=False)}
+
+PRODUCT PRESERVATION:
+- Use the reference image only to understand the actual product.
+- Generate a completely new commercial product photograph.
+- Preserve recognizable product identity, shape, color, material,
+  pattern, proportions, and important details as closely as possible.
+- Do not replace the product with a different product.
+- Do not invent product features, accessories, labels, or branding.
+- Do not reproduce or reuse the original image background or composition.
+- Create a new environment that follows the selected creative concept.
+- Keep the product clearly visible and fully inside the frame.
+- Do not include text, letters, numbers, logos, or watermarks.
+- Do not include promotional badges or typography.
+
+Generate the product visual only.
+"""
+
+            ai_product_visual_bytes = generate_image(
+                prompt=image_generation_prompt,
                 aspect_ratio=str(blueprint.get("aspect_ratio") or "1:1"),
+                reference_image_bytes=product_image_bytes,
+                reference_image_mime_type=product_image_mime_type,
             )
 
-            # Render blueprint menjadi PNG (dengan foto produk & keputusan kreatif Gemini)
+            # Renderer hanya menerima gambar hasil generasi AI, bukan foto Shopee.
             local_path = render_design(
                 asset_id=UUID(asset_id),
                 design_data=blueprint,
-                product_image_url=product_image_url,
-                ai_background_bytes=ai_bg_bytes,
-                product_image_bytes=product_image_bytes,
+                ai_product_visual_bytes=ai_product_visual_bytes,
             )
 
             # Upload PNG ke Supabase Storage
