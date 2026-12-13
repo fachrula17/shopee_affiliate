@@ -212,6 +212,45 @@ def _extract_jsonld_images(value, results):
             _extract_jsonld_images(child, results)
 
 
+def _extract_embedded_image_urls(body: str) -> list[str]:
+    """
+    Mencari URL gambar Shopee yang tertanam
+    dalam JSON atau JavaScript halaman.
+    """
+    if not body:
+        return []
+
+    normalized = (
+        body
+        .replace(r"\/", "/")
+        .replace(r"\u002F", "/")
+        .replace(r"\u002f", "/")
+        .replace("&amp;", "&")
+    )
+
+    pattern = re.compile(
+        r'https?://[^\s"\'<>\\\\]+'
+        r'|//[^\s"\'<>\\\\]+'
+    )
+
+    results = []
+
+    for match in pattern.findall(normalized):
+        url = match.rstrip("),;]}")
+
+        if url.startswith("//"):
+            url = "https:" + url
+
+        if (
+            _valid_image_url(url)
+            and url not in results
+        ):
+            results.append(url)
+
+    return results
+
+
+
 def is_google_cse_configured() -> bool:
     return bool(
         (os.getenv("GOOGLE_CSE_API_KEY") or "").strip()
@@ -319,6 +358,11 @@ def _extract_product_images_from_url(
                 return []
 
             body = response.text[:500_000]
+            print("Shopee HTTP status:", response.status_code)
+            print("Shopee final URL:", final_url)
+            print("Shopee content type:", content_type)
+            print("Shopee HTML length:", len(body))
+            print("Shopee HTML preview:", body[:500])
 
     except Exception as exc:
         print(
@@ -337,6 +381,11 @@ def _extract_product_images_from_url(
 
     candidates = []
 
+    # URL gambar yang tertanam dalam JavaScript.
+    for image_url in _extract_embedded_image_urls(body):
+        if image_url not in candidates:
+            candidates.append(image_url)
+            
     # Metadata dan referensi gambar HTML.
     for raw_url in parser.images:
         image_url = urljoin(final_url, raw_url)
