@@ -62,6 +62,10 @@ def select_daily_recommended_products(
         if prod.get("id") in already_run_ids:
             continue
 
+        # Produk harus memiliki gambar valid yang sudah tersimpan.
+        if not prod.get("image_url"):
+            continue
+
         try:
             rating = float(prod.get("rating")) if prod.get("rating") is not None else 0.0
             sold = int(prod.get("sold_count")) if prod.get("sold_count") is not None else 0

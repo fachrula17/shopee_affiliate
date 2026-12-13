@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from app.services.database import db
 from app.services.image_storage import delete_storage_files
-
+from app.services.product_image_finder import resolve_product_image_reference
 
 WIB_TZ = timezone(timedelta(hours=7))
 
@@ -94,6 +94,45 @@ def _pick_column(row: dict, aliases: list[str]):
             return normalized[alias]
     return None
 
+def _resolve_required_product_image(
+    client,
+    item: dict,
+) -> dict | None:
+    """
+    Memastikan produk memiliki gambar yang berhasil diunduh dan divalidasi.
+    Produk tanpa gambar tidak boleh diteruskan ke database.
+    """
+    try:
+        result = resolve_product_image_reference(
+            client=client,
+            product_id=None,
+            product_name=item.get("name") or "",
+            affiliate_url=item.get("affiliate_url") or "",
+            existing_image_url=item.get("image_url"),
+            category=item.get("category"),
+        )
+
+        if not result:
+            return None
+
+        image_url = result.get("image_url")
+        image_bytes = result.get("image_bytes")
+
+        if not image_url or not image_bytes:
+            return None
+
+        return {
+            "image_url": image_url,
+            "image_bytes": image_bytes,
+            "source": result.get("source"),
+        }
+
+    except Exception as exc:
+        print(
+            f"Gagal mencari gambar produk "
+            f"'{item.get('name')}': {exc}"
+        )
+        return None
 
 def parse_shopee_affiliate_csv(file_bytes: bytes) -> list[dict]:
     text = None
@@ -192,73 +231,137 @@ def parse_shopee_affiliate_csv(file_bytes: bytes) -> list[dict]:
 
 def import_catalog_items(items: list[dict]) -> dict:
     if not items:
-        raise HTTPException(status_code=400, detail="Daftar produk import kosong.")
+        raise HTTPException(
+            status_code=400,
+            detail="Daftar produk import kosong."
+        )
 
     client = db()
-    deduped = {}
+    raw_items = {}
+
     for item in items:
         url = str(item.get("affiliate_url") or "").strip()
         name = str(item.get("name") or "").strip()
+
         if not url or not name:
             continue
+
+        raw_items[url] = item
+
+    if not raw_items:
+        raise HTTPException(
+            status_code=400,
+            detail="Tidak ada item valid untuk diimport."
+        )
+
+    # Cari dan validasi gambar SEBELUM menyimpan ke katalog.
+    deduped = {}
+    image_failed = []
+
+    for url, item in raw_items.items():
+        image_result = _resolve_required_product_image(client, item)
+
+        if not image_result:
+            image_failed.append(item.get("name"))
+            print(
+                f"Produk dilewati karena gambar tidak ditemukan: "
+                f"{item.get('name')}"
+            )
+            continue
+
+        commission = item.get("commission")
+
         deduped[url] = {
-            "name": name,
+            "name": str(item.get("name") or "").strip(),
             "affiliate_url": url,
             "external_item_id": item.get("external_item_id"),
             "shop_name": item.get("shop_name"),
             "price": item.get("price"),
             "category": item.get("category"),
-            "image_url": str(item["image_url"]).strip() if item.get("image_url") else None,
+
+            # Hanya URL gambar yang disimpan ke database.
+            # image_bytes digunakan untuk memastikan gambar berhasil diunduh.
+            "image_url": image_result["image_url"],
+
             "rating": item.get("rating"),
             "sold_count": item.get("sold_count"),
-            "commission": item.get("commission"),
+            "commission": commission,
             "commission_rate": item.get("commission_rate"),
             "extra_commission": bool(
                 item.get("extra_commission")
-                or (item.get("commission") is not None and float(item.get("commission")) > 0)
+                or (commission is not None and float(commission) > 0)
             ),
             "updated_at": _now_utc_iso(),
         }
 
     if not deduped:
-        raise HTTPException(status_code=400, detail="Tidak ada item valid untuk diimport.")
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": (
+                    "Tidak ada produk yang berhasil diimport "
+                    "karena gambar produk tidak ditemukan atau tidak valid."
+                ),
+                "image_failed": image_failed,
+            },
+        )
 
     urls = list(deduped.keys())
+
     existing_resp = (
         client.table("affiliate_product_catalog")
         .select("id, affiliate_url, status")
         .in_("affiliate_url", urls)
         .execute()
     )
-    existing_by_url = {r["affiliate_url"]: r for r in (existing_resp.data or [])}
+
+    existing_by_url = {
+        r["affiliate_url"]: r
+        for r in (existing_resp.data or [])
+    }
 
     inserted_count = 0
     updated_count = 0
-    skipped_count = 0
+    skipped_count = len(image_failed)
 
     to_insert = []
+
     for url, payload in deduped.items():
         existing = existing_by_url.get(url)
+
         if not existing:
-            to_insert.append({**payload, "status": "available"})
+            to_insert.append({
+                **payload,
+                "status": "available",
+            })
+
         elif existing.get("status") in ("available", "rejected"):
-            client.table("affiliate_product_catalog").update(payload).eq("id", existing["id"]).execute()
+            client.table("affiliate_product_catalog").update(
+                payload
+            ).eq("id", existing["id"]).execute()
+
             updated_count += 1
+
         else:
             skipped_count += 1
 
     if to_insert:
-        res = client.table("affiliate_product_catalog").insert(to_insert).execute()
+        res = (
+            client.table("affiliate_product_catalog")
+            .insert(to_insert)
+            .execute()
+        )
         inserted_count = len(res.data or [])
 
     return {
         "success": True,
-        "total_received": len(deduped),
+        "total_received": len(raw_items),
+        "image_failed": len(image_failed),
         "inserted": inserted_count,
         "updated": updated_count,
         "skipped": skipped_count,
+        "failed_products": image_failed,
     }
-
 
 def list_catalog_items(status: str | None = None, limit: int = 100) -> list[dict]:
     client = db()
@@ -410,11 +513,57 @@ def approve_catalog_product(catalog_id: str) -> dict:
 
     item = item_resp.data[0]
     current_status = item.get("status")
+
+        # Pastikan gambar tersedia sebelum produk disetujui.
+    image_result = _resolve_required_product_image(client, item)
+
+    if not image_result:
+        return {
+            "success": False,
+            "message": (
+                "Produk tidak dapat disetujui karena gambar "
+                "tidak ditemukan atau tidak valid."
+            ),
+            "product_name": item.get("name"),
+        }
+
+    item["image_url"] = image_result["image_url"]
+
+    # Perbarui URL gambar katalog dengan hasil validasi terbaru.
+    client.table("affiliate_product_catalog").update({
+        "image_url": image_result["image_url"],
+        "updated_at": _now_utc_iso(),
+    }).eq("id", normalized).execute()
+
+    item = item_resp.data[0]
+    current_status = item.get("status")
+
     if current_status not in ("pending_approval", "available"):
         return {
             "success": False,
             "message": f"Produk sudah diproses (status: {current_status}).",
         }
+
+    # Pastikan gambar tersedia sebelum produk disetujui.
+    image_result = _resolve_required_product_image(client, item)
+
+    if not image_result:
+        return {
+            "success": False,
+            "message": (
+                "Produk tidak dapat disetujui karena gambar "
+                "tidak ditemukan atau tidak valid."
+            ),
+            "product_name": item.get("name"),
+        }
+
+    item["image_url"] = image_result["image_url"]
+
+    # Perbarui URL gambar katalog.
+    client.table("affiliate_product_catalog").update({
+        "image_url": image_result["image_url"],
+        "updated_at": _now_utc_iso(),
+    }).eq("id", normalized).execute()
 
     claim_resp = (
         client.table("affiliate_product_catalog")
