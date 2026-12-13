@@ -72,6 +72,10 @@ from app.services.social_account_service import (
     get_social_account_by_id,
     disconnect_social_account,
 )
+from app.services.browserless_service import (
+    is_browserless_configured,
+    test_browserless_connection,
+)
 
 load_dotenv()
 
@@ -2127,134 +2131,25 @@ def social_account_detail(account_id: str):
 
 @app.get("/browserless-test")
 def browserless_test():
-    token = os.getenv("BROWSERLESS_TOKEN")
-
-    if not token:
+    if not is_browserless_configured():
         raise HTTPException(
             status_code=500,
             detail="BROWSERLESS_TOKEN belum dikonfigurasi."
         )
 
-    endpoint = (
-        "https://production-sfo.browserless.io/content"
-    )
-
     try:
-        response = httpx.post(
-            endpoint,
-            params={"token": token},
-            json={
-                "url": "https://example.com/"
-            },
-            headers={
-                "Cache-Control": "no-cache",
-                "Content-Type": "application/json"
-            },
-            timeout=60.0
-        )
-
-        response.raise_for_status()
-
-        html_content = response.text
-
-        return {
-            "success": True,
-            "message": "Browserless Content API berhasil.",
-            "html_length": len(html_content),
-            "contains_example_domain": (
-                "Example Domain" in html_content
-            )
-        }
-
-    except httpx.HTTPStatusError as exc:
-        print(
-            "BROWSERLESS HTTP ERROR:",
-            exc.response.status_code,
-            exc.response.text[:1000]
-        )
-
-        raise HTTPException(
-            status_code=502,
-            detail=f"Browserless HTTP error: {exc.response.status_code}"
-        )
-
+        return test_browserless_connection()
     except Exception as exc:
+        error_message = str(exc)
         print(
-            "BROWSERLESS ERROR:",
-            type(exc).__name__,
-            str(exc)[:1000]
-        )
-
-        raise HTTPException(
-            status_code=502,
-            detail="Browserless Content API gagal."
-        )
-    token = os.getenv("BROWSERLESS_TOKEN")
-
-    if not token:
-        raise HTTPException(
-            status_code=500,
-            detail="BROWSERLESS_TOKEN belum dikonfigurasi."
-        )
-
-    ws_endpoint = (
-        f"wss://production-sfo.browserless.io?token={token}"
-    )
-
-    stage = "memulai koneksi"
-
-    try:
-        stage = "menghubungkan ke Browserless"
-
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(
-                ws_endpoint,
-                timeout=30000
-            )
-
-            try:
-                stage = "membuat halaman browser"
-
-                page = browser.new_page()
-
-                stage = "membuka halaman pengujian"
-
-                page.goto(
-                    "https://example.com",
-                    wait_until="domcontentloaded",
-                    timeout=30000
-                )
-
-                title = page.title()
-
-                page.close()
-
-                return {
-                    "success": True,
-                    "message": "Browserless berhasil terhubung.",
-                    "browser": "Chromium",
-                    "page_title": title
-                }
-
-            finally:
-                browser.close()
-
-    except Exception as exc:
-        error_message = str(exc).replace(token, "[REDACTED]")
-
-        print(
-            f"BROWSERLESS ERROR [{stage}]: "
+            f"BROWSERLESS ERROR [browserless_rest_function]: "
             f"{type(exc).__name__}: {error_message[:1000]}"
         )
-
         raise HTTPException(
             status_code=502,
-            detail=f"Browserless gagal pada tahap: {stage}. Periksa Vercel Logs."
-        )
-
-    except Exception:
-        print("Browserless connection test failed.")
-        raise HTTPException(
-            status_code=502,
-            detail="Koneksi Browserless gagal. Periksa token dan konfigurasi."
+            detail={
+                "message": "Browserless gagal terhubung melalui REST /function API.",
+                "error_type": type(exc).__name__,
+                "error_detail": error_message[:400],
+            },
         )
