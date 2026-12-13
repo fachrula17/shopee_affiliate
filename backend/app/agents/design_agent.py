@@ -233,12 +233,7 @@ def _normalize_blueprint(
     blueprint: dict,
     platform_key: str,
 ) -> dict:
-    """
-    Menjaga kelengkapan blueprint.
-
-    Layout architecture masih dipertahankan agar kompatibel
-    dengan renderer yang saat ini digunakan.
-    """
+    """Menjaga kelengkapan blueprint desain."""
 
     normalized = dict(blueprint)
 
@@ -270,7 +265,6 @@ def _normalize_blueprint(
         layout_arch = "lifestyle_split_warm"
 
     normalized["layout_architecture"] = layout_arch
-
     normalized["layout"] = layout_arch
 
     raw_colors = (
@@ -471,6 +465,91 @@ Generate the product visual only.
 """
 
 
+def _generate_product_visual(
+    blueprint: dict,
+    product_name: str,
+    product_image_bytes: bytes,
+    product_image_mime_type: str,
+    platform: str,
+) -> tuple[bytes, str]:
+    """
+    Membuat visual produk dengan Gemini.
+
+    Jika Gemini tidak tersedia atau gagal, gunakan foto
+    produk asli sebagai fallback.
+    """
+
+    image_generation_prompt = (
+        _build_image_generation_prompt(
+            blueprint=blueprint,
+            product_name=product_name,
+        )
+    )
+
+    ai_product_visual_bytes = None
+    visual_source = "original_product_image"
+
+    try:
+        ai_product_visual_bytes = generate_image(
+            prompt=image_generation_prompt,
+            aspect_ratio=str(
+                blueprint.get("aspect_ratio") or "1:1"
+            ),
+            reference_image_bytes=product_image_bytes,
+            reference_image_mime_type=product_image_mime_type,
+        )
+
+    except Exception as image_error:
+        print(
+            f"Gemini Image Gen gagal untuk {platform}: "
+            f"{str(image_error)[:250]}"
+        )
+
+    if ai_product_visual_bytes:
+        try:
+            ai_product_visual_bytes = _validate_image_bytes(
+                ai_product_visual_bytes,
+                f"Visual produk Gemini untuk {platform}",
+            )
+
+            visual_source = "gemini_generated"
+
+        except Exception as validation_error:
+            print(
+                f"Visual Gemini tidak valid untuk {platform}: "
+                f"{str(validation_error)}"
+            )
+
+            ai_product_visual_bytes = None
+
+    if not ai_product_visual_bytes:
+        print(
+            f"Gemini tidak tersedia untuk {platform}. "
+            "Menggunakan foto produk asli dari Shopee."
+        )
+
+        ai_product_visual_bytes = product_image_bytes
+        visual_source = "original_product_image"
+
+    ai_product_visual_bytes = _validate_image_bytes(
+        ai_product_visual_bytes,
+        f"Visual produk final untuk {platform}",
+    )
+
+    visual_mime_type = _detect_image_mime_type(
+        ai_product_visual_bytes
+    )
+
+    print(
+        f"Visual produk siap: {platform} | "
+        f"source={visual_source} | "
+        f"mime={visual_mime_type} | "
+        f"bytes={len(ai_product_visual_bytes)}"
+    )
+
+    return ai_product_visual_bytes, visual_source
+
+
 def run_design_agent(
     run_id: UUID,
     revision_context: dict | None = None,
@@ -482,7 +561,7 @@ def run_design_agent(
     2. Membaca instruksi revisi Quality Agent.
     3. Mengambil foto referensi produk.
     4. Membuat tiga blueprint desain.
-    5. Membuat visual produk baru menggunakan Gemini Image.
+    5. Membuat visual produk dengan Gemini atau fallback.
     6. Merender desain.
     7. Mengunggah desain ke storage.
     8. Menandai task selesai setelah ketiga aset berhasil.
@@ -672,17 +751,15 @@ def run_design_agent(
             or product_image_url
         )
 
-        product_image_bytes = image_ref.get(
-            "image_bytes"
-        )
-
         product_image_bytes = _validate_image_bytes(
-            product_image_bytes,
+            image_ref.get("image_bytes"),
             "Foto referensi produk",
         )
 
         product_image_mime_type = (
-            _detect_image_mime_type(product_image_bytes)
+            _detect_image_mime_type(
+                product_image_bytes
+            )
         )
 
         product_details["image_url"] = product_image_url
@@ -933,27 +1010,16 @@ Keluarkan JSON valid tanpa markdown.
                 f"Memulai pembuatan visual: {platform}"
             )
 
-            # Buat visual produk baru dengan Gemini.
-            image_generation_prompt = (
-                _build_image_generation_prompt(
+            # Gemini berhasil: gunakan hasil Gemini.
+            # Gemini gagal: gunakan foto Shopee asli.
+            ai_product_visual_bytes, visual_source = (
+                _generate_product_visual(
                     blueprint=blueprint,
                     product_name=product_name,
+                    product_image_bytes=product_image_bytes,
+                    product_image_mime_type=product_image_mime_type,
+                    platform=platform,
                 )
-            )
-
-            ai_product_visual_bytes = generate_image(
-                prompt=image_generation_prompt,
-                aspect_ratio=str(
-                    blueprint.get("aspect_ratio") or "1:1"
-                ),
-                reference_image_bytes=product_image_bytes,
-                reference_image_mime_type=product_image_mime_type,
-            )
-
-            # Tidak boleh melanjutkan dengan placeholder.
-            ai_product_visual_bytes = _validate_image_bytes(
-                ai_product_visual_bytes,
-                f"Visual produk Gemini untuk {platform}",
             )
 
             ai_product_visual_mime_type = (
@@ -962,9 +1028,9 @@ Keluarkan JSON valid tanpa markdown.
                 )
             )
 
-            print(
-                f"Visual Gemini berhasil dibuat: {platform} "
-                f"({ai_product_visual_mime_type})"
+            blueprint["visual_source"] = visual_source
+            blueprint["visual_source_mime_type"] = (
+                ai_product_visual_mime_type
             )
 
             ai_summary = (
@@ -993,8 +1059,10 @@ Keluarkan JSON valid tanpa markdown.
                 "status": "draft",
             }
 
-            # Cari aset lama agar revisi memperbarui aset,
-            # bukan membuat duplikasi baru.
+            # --------------------------------------------------
+            # CARI ASET LAMA AGAR REVISI TIDAK DUPLIKASI
+            # --------------------------------------------------
+
             existing_response = (
                 client.table("image_assets")
                 .select("id")
@@ -1036,7 +1104,10 @@ Keluarkan JSON valid tanpa markdown.
                     f"Asset ID tidak tersedia untuk {platform}."
                 )
 
-            # Render menggunakan visual baru dari Gemini.
+            # --------------------------------------------------
+            # RENDER DESAIN
+            # --------------------------------------------------
+
             local_path = render_design(
                 asset_id=UUID(str(asset_id)),
                 design_data=blueprint,
@@ -1048,7 +1119,10 @@ Keluarkan JSON valid tanpa markdown.
                     f"Renderer tidak menghasilkan file untuk {platform}."
                 )
 
-            # Upload ke storage.
+            # --------------------------------------------------
+            # UPLOAD KE STORAGE
+            # --------------------------------------------------
+
             storage_path = upload_image(
                 asset_id=asset_id,
                 local_path=local_path,
@@ -1059,7 +1133,10 @@ Keluarkan JSON valid tanpa markdown.
                     f"Upload gambar gagal untuk {platform}."
                 )
 
-            # Ambil data aset terbaru.
+            # --------------------------------------------------
+            # AMBIL DATA ASET TERBARU
+            # --------------------------------------------------
+
             updated_asset = (
                 client.table("image_assets")
                 .select("*")
@@ -1078,7 +1155,9 @@ Keluarkan JSON valid tanpa markdown.
             )
 
             print(
-                f"Design asset selesai: {platform} | {storage_path}"
+                f"Design asset selesai: {platform} | "
+                f"source={visual_source} | "
+                f"{storage_path}"
             )
 
         # --------------------------------------------------
@@ -1090,7 +1169,24 @@ Keluarkan JSON valid tanpa markdown.
                 "Tidak semua desain platform berhasil dibuat."
             )
 
-        # Task baru boleh selesai setelah seluruh aset berhasil.
+        completed_platforms = {
+            asset.get("platform")
+            for asset in saved_assets
+        }
+
+        expected_platforms = set(
+            PLATFORM_MAPPING.values()
+        )
+
+        if completed_platforms != expected_platforms:
+            raise RuntimeError(
+                "Platform desain yang tersimpan tidak lengkap."
+            )
+
+        # --------------------------------------------------
+        # 9. TASK SELESAI
+        # --------------------------------------------------
+
         mark_task_done(
             client,
             design_task_id,
@@ -1098,7 +1194,8 @@ Keluarkan JSON valid tanpa markdown.
         )
 
         print(
-            f"Design Agent selesai. Total aset: {len(saved_assets)}"
+            f"Design Agent selesai. "
+            f"Total aset: {len(saved_assets)}"
         )
 
         return {
@@ -1115,13 +1212,20 @@ Keluarkan JSON valid tanpa markdown.
             f"Design Agent gagal: {error_message}"
         )
 
-        mark_task_failed(
-            client,
-            run_id,
-            "design",
-            error_message,
-            task_id=design_task_id,
-        )
+        if design_task_id:
+            try:
+                mark_task_failed(
+                    client,
+                    run_id,
+                    "design",
+                    error_message,
+                    task_id=design_task_id,
+                )
+            except Exception as task_error:
+                print(
+                    "Gagal memperbarui status Design task: "
+                    f"{str(task_error)}"
+                )
 
         raise RuntimeError(
             f"Design Agent gagal: {error_message}"
