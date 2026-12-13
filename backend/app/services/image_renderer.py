@@ -1,6 +1,6 @@
 
 import os
-import textwrap
+import math
 from io import BytesIO
 from uuid import UUID
 
@@ -31,10 +31,20 @@ CANVAS_SIZES = {
 
 
 DEFAULT_PALETTE = {
-    "background": (245, 241, 235),
-    "secondary": (255, 255, 255),
-    "accent": (185, 103, 75),
-    "text": (35, 35, 35),
+    "background": (241, 237, 229),
+    "secondary": (250, 247, 241),
+    "accent": (174, 105, 76),
+    "text": (39, 36, 32),
+}
+
+
+SUPPORTED_LAYOUTS = {
+    "premium_beauty_editorial",
+    "lifestyle_split_warm",
+    "editorial_fashion_magazine",
+    "futuristic_tech_hud",
+    "cozy_home_card",
+    "creative_promo_pop",
 }
 
 
@@ -47,7 +57,11 @@ def load_font(size: int, bold: bool = False, serif: bool = False):
         os.path.dirname(os.path.dirname(__file__))
     )
 
-    bundled_dir = os.path.join(base_dir, "assets", "fonts")
+    bundled_dir = os.path.join(
+        base_dir,
+        "assets",
+        "fonts",
+    )
 
     candidates = []
 
@@ -133,7 +147,7 @@ def contrast_color(color):
     return (
         (255, 255, 255)
         if luminance(color) < 0.52
-        else (25, 25, 25)
+        else (30, 29, 27)
     )
 
 
@@ -151,7 +165,7 @@ def extract_theme(data):
 
     secondary = parse_color(
         palette[1] if len(palette) > 1 else None,
-        blend(bg, (255, 255, 255), 0.4),
+        DEFAULT_PALETTE["secondary"],
     )
 
     accent = parse_color(
@@ -164,7 +178,7 @@ def extract_theme(data):
         contrast_color(bg),
     )
 
-    if abs(luminance(text) - luminance(bg)) < 0.28:
+    if abs(luminance(text) - luminance(bg)) < 0.30:
         text = contrast_color(bg)
 
     return {
@@ -172,165 +186,108 @@ def extract_theme(data):
         "secondary": secondary,
         "accent": accent,
         "text": text,
-        "muted": blend(text, bg, 0.35),
+        "muted": blend(text, bg, 0.42),
         "on_accent": contrast_color(accent),
-        "on_secondary": contrast_color(secondary),
     }
 
 
 # ============================================================
-# BACKGROUND
+# CANVAS AND BACKGROUND
 # ============================================================
 
 def create_background(width, height, theme):
+    """
+    Membuat background gradasi halus.
+    Tidak menggunakan kotak atau ornamen dekoratif berlebihan.
+    """
+
+    top = blend(
+        theme["background"],
+        (255, 255, 255),
+        0.16,
+    )
+
+    bottom = blend(
+        theme["background"],
+        theme["secondary"],
+        0.45,
+    )
+
     strip = Image.new("RGB", (1, 256))
 
     for y in range(256):
         strip.putpixel(
             (0, y),
-            blend(
-                theme["background"],
-                theme["secondary"],
-                y / 255,
-            ),
+            blend(top, bottom, y / 255),
         )
 
-    image = strip.resize(
+    canvas = strip.resize(
         (width, height),
         Image.Resampling.BICUBIC,
     )
 
+    return canvas.convert("RGBA")
+
+
+def add_soft_glow(
+    canvas,
+    position,
+    radius,
+    color,
+    opacity=45,
+):
     overlay = Image.new(
         "RGBA",
-        (width, height),
+        canvas.size,
         (0, 0, 0, 0),
     )
 
     draw = ImageDraw.Draw(overlay)
 
-    accent = theme["accent"]
+    x, y = position
 
     draw.ellipse(
         (
-            int(width * 0.45),
-            int(height * 0.05),
-            int(width * 1.15),
-            int(height * 0.65),
+            x - radius,
+            y - radius,
+            x + radius,
+            y + radius,
         ),
-        fill=(*accent, 28),
-    )
-
-    draw.ellipse(
-        (
-            int(-width * 0.2),
-            int(height * 0.55),
-            int(width * 0.55),
-            int(height * 1.15),
-        ),
-        fill=(*theme["secondary"], 65),
+        fill=(*color, opacity),
     )
 
     overlay = overlay.filter(
         ImageFilter.GaussianBlur(
-            max(25, int(width * 0.055))
+            max(20, int(radius * 0.45))
         )
     )
 
-    image = Image.alpha_composite(
-        image.convert("RGBA"),
-        overlay,
-    ).convert("RGB")
-
-    return image
+    canvas.alpha_composite(overlay)
 
 
-def draw_decoration(image, theme, style):
-    width, height = image.size
+def add_grain(canvas, opacity=8):
+    """
+    Grain tipis untuk mengurangi kesan flat digital.
+    """
+
+    noise = Image.effect_noise(
+        canvas.size,
+        18,
+    ).convert("L")
+
+    noise = noise.point(
+        lambda value: int(value * opacity / 255)
+    )
 
     overlay = Image.new(
         "RGBA",
-        (width, height),
-        (0, 0, 0, 0),
+        canvas.size,
+        (255, 255, 255, 0),
     )
 
-    draw = ImageDraw.Draw(overlay)
+    overlay.putalpha(noise)
 
-    accent = theme["accent"]
-
-    if style == "geometric":
-        draw.polygon(
-            [
-                (0, 0),
-                (width * 0.4, 0),
-                (0, height * 0.35),
-            ],
-            fill=(*accent, 35),
-        )
-
-        draw.polygon(
-            [
-                (width, height * 0.65),
-                (width, height),
-                (width * 0.65, height),
-            ],
-            fill=(*accent, 28),
-        )
-
-    elif style == "editorial":
-        margin = int(width * 0.07)
-
-        draw.rectangle(
-            (
-                margin,
-                margin,
-                width - margin,
-                height - margin,
-            ),
-            outline=(*accent, 55),
-            width=3,
-        )
-
-    elif style == "organic":
-        draw.ellipse(
-            (
-                -width * 0.2,
-                height * 0.68,
-                width * 0.7,
-                height * 1.2,
-            ),
-            fill=(*accent, 35),
-        )
-
-        draw.ellipse(
-            (
-                width * 0.68,
-                -height * 0.1,
-                width * 1.2,
-                height * 0.35,
-            ),
-            fill=(*theme["secondary"], 60),
-        )
-
-    elif style == "minimal":
-        margin = int(width * 0.06)
-
-        draw.line(
-            (
-                margin,
-                int(height * 0.12),
-                width - margin,
-                int(height * 0.12),
-            ),
-            fill=(*accent, 90),
-            width=3,
-        )
-
-    image = Image.alpha_composite(
-        image.convert("RGBA"),
-        overlay,
-    ).convert("RGB")
-
-    return image
+    canvas.alpha_composite(overlay)
 
 
 # ============================================================
@@ -340,8 +297,8 @@ def draw_decoration(image, theme, style):
 def load_product_visual(image_bytes):
     if not image_bytes:
         raise ValueError(
-            "Gambar produk hasil Gemini kosong. "
-            "Renderer tidak akan membuat placeholder."
+            "Foto produk kosong. "
+            "Renderer membutuhkan foto produk yang valid."
         )
 
     try:
@@ -354,63 +311,82 @@ def load_product_visual(image_bytes):
 
         if source.width < 100 or source.height < 100:
             raise ValueError(
-                "Resolusi gambar produk terlalu kecil."
+                "Resolusi foto produk terlalu kecil."
             )
 
-        return source.convert("RGB")
+        if source.mode in ("RGBA", "LA"):
+            background = Image.new(
+                "RGBA",
+                source.size,
+                (255, 255, 255, 255),
+            )
+
+            background.alpha_composite(
+                source.convert("RGBA")
+            )
+
+            source = background.convert("RGB")
+        else:
+            source = source.convert("RGB")
+
+        return source
 
     except Exception as exc:
         raise ValueError(
-            f"Gambar produk dari Gemini tidak valid: {exc}"
+            f"Foto produk tidak valid: {exc}"
         ) from exc
 
 
-def rounded_product_photo(
+def create_product_card(
     photo,
     size,
-    radius=30,
-    fit_mode="contain",
+    background=(255, 255, 255),
+    padding=20,
 ):
     width, height = size
 
-    if fit_mode == "cover":
-        content = ImageOps.fit(
-            photo,
-            (width, height),
-            method=Image.Resampling.LANCZOS,
-        )
+    card = Image.new(
+        "RGB",
+        (width, height),
+        background,
+    )
 
-    else:
-        content = Image.new(
-            "RGB",
-            (width, height),
-            (255, 255, 255),
-        )
+    available_width = max(20, width - padding * 2)
+    available_height = max(20, height - padding * 2)
 
-        fitted = ImageOps.contain(
-            photo,
-            (width, height),
-            method=Image.Resampling.LANCZOS,
-        )
+    fitted = ImageOps.contain(
+        photo,
+        (available_width, available_height),
+        method=Image.Resampling.LANCZOS,
+    )
 
-        x = (width - fitted.width) // 2
-        y = (height - fitted.height) // 2
+    x = (width - fitted.width) // 2
+    y = (height - fitted.height) // 2
 
-        content.paste(fitted, (x, y))
+    card.paste(fitted, (x, y))
 
+    return card
+
+
+def rounded_mask(size, radius):
     mask = Image.new(
         "L",
-        (width, height),
+        size,
         0,
     )
 
     ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, width - 1, height - 1),
+        (
+            0,
+            0,
+            size[0] - 1,
+            size[1] - 1,
+        ),
         radius=radius,
         fill=255,
     )
 
-    return content.convert("RGBA"), mask
+    return mask
 
 
 def place_product(
@@ -418,21 +394,33 @@ def place_product(
     photo,
     box,
     theme,
-    radius=30,
-    fit_mode="contain",
+    radius=28,
+    padding=22,
+    background=None,
     shadow=True,
-    border=True,
 ):
+    """
+    Menampilkan foto produk tanpa mengubah proporsi aslinya.
+    """
+
     x1, y1, x2, y2 = map(int, box)
 
     width = max(20, x2 - x1)
     height = max(20, y2 - y1)
 
-    content, mask = rounded_product_photo(
+    background = background or theme["secondary"]
+
+    product_card = create_product_card(
         photo,
         (width, height),
-        radius=radius,
-        fit_mode=fit_mode,
+        background=background,
+        padding=padding,
+    )
+
+    product_rgba = product_card.convert("RGBA")
+    mask = rounded_mask(
+        (width, height),
+        radius,
     )
 
     if shadow:
@@ -447,42 +435,40 @@ def place_product(
         shadow_draw.rounded_rectangle(
             (
                 x1 + 8,
-                y1 + 14,
+                y1 + 15,
                 x2 + 8,
-                y2 + 14,
+                y2 + 15,
             ),
             radius=radius,
-            fill=(0, 0, 0, 65),
+            fill=(30, 25, 20, 55),
         )
 
         shadow_layer = shadow_layer.filter(
-            ImageFilter.GaussianBlur(22)
+            ImageFilter.GaussianBlur(25)
         )
 
-        canvas.paste(
-            shadow_layer,
-            (0, 0),
-            shadow_layer,
-        )
+        canvas.alpha_composite(shadow_layer)
 
     canvas.paste(
-        content,
+        product_rgba,
         (x1, y1),
         mask,
     )
-
-    if border:
-        ImageDraw.Draw(canvas).rounded_rectangle(
-            (x1, y1, x2 - 1, y2 - 1),
-            radius=radius,
-            outline=theme["secondary"],
-            width=5,
-        )
 
 
 # ============================================================
 # TEXT UTILITIES
 # ============================================================
+
+def text_width(draw, text, font):
+    bbox = draw.textbbox(
+        (0, 0),
+        str(text),
+        font=font,
+    )
+
+    return bbox[2] - bbox[0]
+
 
 def wrap_by_width(draw, text, font, max_width):
     words = str(text or "").split()
@@ -498,19 +484,33 @@ def wrap_by_width(draw, text, font, max_width):
             f"{current} {word}".strip()
         )
 
-        bbox = draw.textbbox(
-            (0, 0),
-            candidate,
-            font=font,
-        )
-
-        if bbox[2] - bbox[0] <= max_width:
+        if text_width(draw, candidate, font) <= max_width:
             current = candidate
         else:
             if current:
                 lines.append(current)
 
-            current = word
+            # Pecah kata yang terlalu panjang agar tidak keluar kanvas.
+            if text_width(draw, word, font) > max_width:
+                part = ""
+
+                for char in word:
+                    candidate_part = part + char
+
+                    if text_width(
+                        draw,
+                        candidate_part,
+                        font,
+                    ) <= max_width:
+                        part = candidate_part
+                    else:
+                        if part:
+                            lines.append(part)
+                        part = char
+
+                current = part
+            else:
+                current = word
 
     if current:
         lines.append(current)
@@ -518,7 +518,7 @@ def wrap_by_width(draw, text, font, max_width):
     return lines
 
 
-def draw_text(
+def draw_text_block(
     draw,
     text,
     position,
@@ -526,7 +526,7 @@ def draw_text(
     fill,
     max_width,
     max_lines=3,
-    line_spacing=1.25,
+    line_spacing=1.2,
     align="left",
 ):
     x, y = position
@@ -538,9 +538,7 @@ def draw_text(
         max_width,
     )[:max_lines]
 
-    line_height = int(
-        font.size * line_spacing
-    )
+    line_height = int(font.size * line_spacing)
 
     for line in lines:
         if align == "center":
@@ -551,6 +549,7 @@ def draw_text(
                 fill=fill,
                 anchor="mt",
             )
+
         elif align == "right":
             draw.text(
                 (x, y),
@@ -559,6 +558,7 @@ def draw_text(
                 fill=fill,
                 anchor="rt",
             )
+
         else:
             draw.text(
                 (x, y),
@@ -572,96 +572,1015 @@ def draw_text(
     return y
 
 
-def draw_badge(
+def fit_font(
     draw,
     text,
-    box,
-    theme,
-    font_size=24,
+    max_width,
+    initial_size,
+    min_size=25,
+    bold=True,
+    serif=False,
 ):
-    x, y = box
+    size = initial_size
+
+    while size >= min_size:
+        font = load_font(
+            size,
+            bold=bold,
+            serif=serif,
+        )
+
+        if text_width(draw, text, font) <= max_width:
+            return font
+
+        size -= 2
+
+    return load_font(
+        min_size,
+        bold=bold,
+        serif=serif,
+    )
+
+
+def draw_eyebrow(
+    draw,
+    text,
+    position,
+    theme,
+    font_size=20,
+):
+    label = str(text or "").strip().upper()[:45]
+
+    if not label:
+        return
 
     font = load_font(
         font_size,
         bold=True,
     )
 
-    label = str(
-        text or "Pilihan Produk"
-    ).strip()[:40]
-
-    bbox = draw.textbbox(
-        (0, 0),
+    draw.text(
+        position,
         label,
         font=font,
+        fill=theme["accent"],
     )
 
-    width = bbox[2] - bbox[0] + 42
-    height = bbox[3] - bbox[1] + 24
 
-    draw.rounded_rectangle(
+def draw_cta_minimal(
+    draw,
+    text,
+    position,
+    theme,
+    font_size=23,
+):
+    """
+    CTA berbentuk editorial text-link.
+    Tidak memakai tombol besar generik.
+    """
+
+    x, y = position
+
+    label = str(
+        text or "Lihat produk"
+    ).strip()[:45]
+
+    font = load_font(
+        font_size,
+        bold=True,
+    )
+
+    draw.text(
+        (x, y),
+        label,
+        font=font,
+        fill=theme["text"],
+    )
+
+    label_width = text_width(
+        draw,
+        label,
+        font,
+    )
+
+    line_y = y + font_size + 10
+
+    draw.line(
         (
             x,
-            y,
-            x + width,
-            y + height,
+            line_y,
+            x + min(label_width, 300),
+            line_y,
         ),
-        radius=18,
         fill=theme["accent"],
+        width=4,
     )
 
-    draw.text(
-        (
-            x + width // 2,
-            y + height // 2,
-        ),
-        label,
-        font=font,
-        fill=theme["on_accent"],
-        anchor="mm",
-    )
 
-    return y + height
-
-
-def draw_cta(
+def draw_index(
     draw,
-    text,
-    box,
+    number,
+    position,
     theme,
-    font_size=29,
 ):
-    x1, y1, x2, y2 = map(int, box)
-
-    draw.rounded_rectangle(
-        (x1, y1, x2, y2),
-        radius=24,
-        fill=theme["accent"],
-    )
-
-    font = load_font(
-        font_size,
-        bold=True,
-    )
-
-    label = str(
-        text or "Lihat Detail Produk"
-    )[:42]
-
     draw.text(
-        (
-            (x1 + x2) // 2,
-            (y1 + y2) // 2,
-        ),
-        label,
-        font=font,
-        fill=theme["on_accent"],
-        anchor="mm",
+        position,
+        str(number).zfill(2),
+        font=load_font(21, bold=True),
+        fill=theme["muted"],
+    )
+
+
+def draw_vertical_rule(
+    draw,
+    x,
+    y1,
+    y2,
+    theme,
+    width=2,
+):
+    draw.line(
+        (x, y1, x, y2),
+        fill=theme["accent"],
+        width=width,
     )
 
 
 # ============================================================
-# LAYOUT COMPOSITIONS
+# COMPOSITION HELPERS
+# ============================================================
+
+def get_content(data, width, height):
+    headline = str(
+        data.get("headline")
+        or "Temukan pilihan yang tepat"
+    ).strip()
+
+    supporting = str(
+        data.get("supporting_text")
+        or ""
+    ).strip()
+
+    badge = str(
+        data.get("badge_text")
+        or data.get("creative_concept")
+        or "CURATED SELECTION"
+    ).strip()
+
+    cta = str(
+        data.get("cta")
+        or "Lihat detail produk"
+    ).strip()
+
+    typography = str(
+        data.get("typography_style")
+        or "clean_modern"
+    ).lower()
+
+    serif = (
+        typography == "serif_luxury"
+        or "editorial" in typography
+    )
+
+    if typography in (
+        "editorial_bold",
+        "tech_condensed",
+    ):
+        headline = headline.upper()
+
+    is_tall = height > width * 1.3
+
+    return {
+        "headline": headline,
+        "supporting": supporting,
+        "badge": badge,
+        "cta": cta,
+        "serif": serif,
+        "is_tall": is_tall,
+        "margin": int(width * 0.075),
+    }
+
+
+def add_editorial_footer(
+    draw,
+    width,
+    height,
+    theme,
+    cta,
+    margin,
+):
+    draw_cta_minimal(
+        draw,
+        cta,
+        (
+            margin,
+            int(height * 0.94) - 42,
+        ),
+        theme,
+    )
+
+    draw.text(
+        (
+            width - margin,
+            int(height * 0.94) - 42,
+        ),
+        "DISCOVER MORE",
+        font=load_font(15, bold=True),
+        fill=theme["muted"],
+        anchor="rt",
+    )
+
+
+# ============================================================
+# LAYOUT 1: PREMIUM EDITORIAL
+# ============================================================
+
+def render_premium_editorial(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = content["margin"]
+    is_tall = content["is_tall"]
+
+    add_soft_glow(
+        canvas,
+        (
+            int(width * 0.72),
+            int(height * 0.32),
+        ),
+        int(width * 0.45),
+        theme["accent"],
+        opacity=22,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (margin, int(height * 0.055)),
+        theme,
+    )
+
+    draw_index(
+        draw,
+        "01",
+        (
+            width - margin,
+            int(height * 0.055),
+        ),
+        theme,
+    )
+
+    if is_tall:
+        photo_box = (
+            int(width * 0.08),
+            int(height * 0.15),
+            int(width * 0.92),
+            int(height * 0.56),
+        )
+
+        headline_y = int(height * 0.62)
+        headline_size = 58
+    else:
+        photo_box = (
+            int(width * 0.43),
+            int(height * 0.16),
+            int(width * 0.92),
+            int(height * 0.82),
+        )
+
+        headline_y = int(height * 0.24)
+        headline_size = 55
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=8,
+        padding=24,
+        background=theme["secondary"],
+        shadow=True,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    if not is_tall:
+        draw_vertical_rule(
+            draw,
+            margin,
+            headline_y - 12,
+            headline_y + 175,
+            theme,
+            width=4,
+        )
+
+        headline_x = margin + 24
+        headline_width = int(width * 0.34)
+    else:
+        headline_x = margin
+        headline_width = width - margin * 2
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        headline_width,
+        headline_size,
+        min_size=38,
+        serif=content["serif"],
+    )
+
+    end_y = draw_text_block(
+        draw,
+        content["headline"],
+        (headline_x, headline_y),
+        font,
+        theme["text"],
+        headline_width,
+        max_lines=3,
+        line_spacing=1.12,
+    )
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (
+            headline_x,
+            end_y + 22,
+        ),
+        load_font(23),
+        theme["muted"],
+        headline_width,
+        max_lines=3,
+    )
+
+    add_editorial_footer(
+        draw,
+        width,
+        height,
+        theme,
+        content["cta"],
+        margin,
+    )
+
+
+# ============================================================
+# LAYOUT 2: LIFESTYLE SPLIT
+# ============================================================
+
+def render_lifestyle_split(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = content["margin"]
+    is_tall = content["is_tall"]
+
+    add_soft_glow(
+        canvas,
+        (
+            int(width * 0.28),
+            int(height * 0.34),
+        ),
+        int(width * 0.40),
+        theme["accent"],
+        opacity=25,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    if is_tall:
+        photo_box = (
+            int(width * 0.07),
+            int(height * 0.07),
+            int(width * 0.93),
+            int(height * 0.56),
+        )
+
+        text_x = margin
+        text_y = int(height * 0.62)
+        text_width = width - margin * 2
+
+    else:
+        photo_box = (
+            int(width * 0.42),
+            int(height * 0.08),
+            int(width * 0.95),
+            int(height * 0.90),
+        )
+
+        text_x = margin
+        text_y = int(height * 0.22)
+        text_width = int(width * 0.34)
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=18,
+        padding=18,
+        background=theme["secondary"],
+        shadow=True,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (text_x, text_y),
+        theme,
+    )
+
+    headline_y = text_y + 48
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        text_width,
+        53 if is_tall else 48,
+        min_size=35,
+        serif=content["serif"],
+    )
+
+    end_y = draw_text_block(
+        draw,
+        content["headline"],
+        (text_x, headline_y),
+        font,
+        theme["text"],
+        text_width,
+        max_lines=3,
+        line_spacing=1.12,
+    )
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (text_x, end_y + 20),
+        load_font(23),
+        theme["muted"],
+        text_width,
+        max_lines=3,
+    )
+
+    draw_cta_minimal(
+        draw,
+        content["cta"],
+        (
+            text_x,
+            int(height * 0.92),
+        ),
+        theme,
+    )
+
+    draw_index(
+        draw,
+        "02",
+        (
+            width - margin,
+            int(height * 0.045),
+        ),
+        theme,
+    )
+
+
+# ============================================================
+# LAYOUT 3: FASHION MAGAZINE
+# ============================================================
+
+def render_fashion_magazine(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = int(width * 0.065)
+    is_tall = content["is_tall"]
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (margin, int(height * 0.045)),
+        theme,
+        font_size=18,
+    )
+
+    draw.line(
+        (
+            margin,
+            int(height * 0.085),
+            width - margin,
+            int(height * 0.085),
+        ),
+        fill=theme["text"],
+        width=2,
+    )
+
+    headline_y = int(height * 0.11)
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        width - margin * 2,
+        66 if is_tall else 58,
+        min_size=38,
+        serif=True,
+    )
+
+    headline_end = draw_text_block(
+        draw,
+        content["headline"],
+        (margin, headline_y),
+        font,
+        theme["text"],
+        width - margin * 2,
+        max_lines=2,
+        line_spacing=1.08,
+    )
+
+    if is_tall:
+        photo_top = max(
+            int(height * 0.28),
+            headline_end + 22,
+        )
+
+        photo_bottom = int(height * 0.77)
+    else:
+        photo_top = max(
+            int(height * 0.30),
+            headline_end + 20,
+        )
+
+        photo_bottom = int(height * 0.79)
+
+    photo_box = (
+        margin,
+        photo_top,
+        width - margin,
+        photo_bottom,
+    )
+
+    # Bidang warna di belakang foto sebagai aksen editorial.
+    accent_layer = Image.new(
+        "RGBA",
+        canvas.size,
+        (0, 0, 0, 0),
+    )
+
+    accent_draw = ImageDraw.Draw(accent_layer)
+
+    accent_draw.rectangle(
+        (
+            photo_box[0] + 20,
+            photo_box[1] + 20,
+            photo_box[2] + 20,
+            photo_box[3] + 20,
+        ),
+        fill=(*theme["accent"], 75),
+    )
+
+    canvas.alpha_composite(accent_layer)
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=3,
+        padding=20,
+        background=theme["secondary"],
+        shadow=False,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (
+            margin,
+            int(height * 0.82),
+        ),
+        load_font(22),
+        theme["muted"],
+        width - margin * 2,
+        max_lines=2,
+    )
+
+    draw_cta_minimal(
+        draw,
+        content["cta"],
+        (
+            margin,
+            int(height * 0.93),
+        ),
+        theme,
+    )
+
+    draw_index(
+        draw,
+        "03",
+        (
+            width - margin,
+            int(height * 0.93),
+        ),
+        theme,
+    )
+
+
+# ============================================================
+# LAYOUT 4: CONTEMPORARY / TECH
+# ============================================================
+
+def render_contemporary(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = content["margin"]
+    is_tall = content["is_tall"]
+
+    # Garis dan bidang asimetris, bukan ornamen HUD berlebihan.
+    draw.rectangle(
+        (
+            0,
+            0,
+            int(width * 0.025),
+            height,
+        ),
+        fill=theme["accent"],
+    )
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (margin, int(height * 0.06)),
+        theme,
+    )
+
+    draw_index(
+        draw,
+        "04",
+        (
+            width - margin,
+            int(height * 0.06),
+        ),
+        theme,
+    )
+
+    if is_tall:
+        photo_box = (
+            int(width * 0.08),
+            int(height * 0.14),
+            int(width * 0.92),
+            int(height * 0.56),
+        )
+
+        headline_y = int(height * 0.63)
+    else:
+        photo_box = (
+            int(width * 0.12),
+            int(height * 0.15),
+            int(width * 0.88),
+            int(height * 0.59),
+        )
+
+        headline_y = int(height * 0.66)
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=14,
+        padding=20,
+        background=theme["secondary"],
+        shadow=True,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        width - margin * 2,
+        55,
+        min_size=36,
+        bold=True,
+    )
+
+    end_y = draw_text_block(
+        draw,
+        content["headline"],
+        (margin, headline_y),
+        font,
+        theme["text"],
+        width - margin * 2,
+        max_lines=2,
+        line_spacing=1.1,
+    )
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (
+            margin,
+            end_y + 15,
+        ),
+        load_font(23),
+        theme["muted"],
+        width - margin * 2,
+        max_lines=2,
+    )
+
+    draw_cta_minimal(
+        draw,
+        content["cta"],
+        (
+            margin,
+            int(height * 0.93),
+        ),
+        theme,
+    )
+
+
+# ============================================================
+# LAYOUT 5: WARM LIFESTYLE
+# ============================================================
+
+def render_warm_lifestyle(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = int(width * 0.07)
+    is_tall = content["is_tall"]
+
+    add_soft_glow(
+        canvas,
+        (
+            int(width * 0.75),
+            int(height * 0.24),
+        ),
+        int(width * 0.40),
+        theme["accent"],
+        opacity=20,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (margin, int(height * 0.065)),
+        theme,
+    )
+
+    if is_tall:
+        photo_box = (
+            margin,
+            int(height * 0.13),
+            width - margin,
+            int(height * 0.56),
+        )
+
+        headline_y = int(height * 0.63)
+    else:
+        photo_box = (
+            int(width * 0.10),
+            int(height * 0.12),
+            int(width * 0.90),
+            int(height * 0.58),
+        )
+
+        headline_y = int(height * 0.65)
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=24,
+        padding=24,
+        background=theme["secondary"],
+        shadow=True,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        width - margin * 2,
+        53,
+        min_size=36,
+        serif=content["serif"],
+    )
+
+    end_y = draw_text_block(
+        draw,
+        content["headline"],
+        (margin, headline_y),
+        font,
+        theme["text"],
+        width - margin * 2,
+        max_lines=2,
+        line_spacing=1.1,
+    )
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (
+            margin,
+            end_y + 18,
+        ),
+        load_font(23),
+        theme["muted"],
+        width - margin * 2,
+        max_lines=2,
+    )
+
+    draw_cta_minimal(
+        draw,
+        content["cta"],
+        (
+            margin,
+            int(height * 0.93),
+        ),
+        theme,
+    )
+
+    draw_index(
+        draw,
+        "05",
+        (
+            width - margin,
+            int(height * 0.065),
+        ),
+        theme,
+    )
+
+
+# ============================================================
+# LAYOUT 6: CREATIVE CAMPAIGN
+# ============================================================
+
+def render_creative_campaign(
+    canvas,
+    photo,
+    theme,
+    content,
+):
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+
+    margin = content["margin"]
+    is_tall = content["is_tall"]
+
+    # Satu bidang aksen besar untuk memberi karakter kampanye.
+    accent_layer = Image.new(
+        "RGBA",
+        canvas.size,
+        (0, 0, 0, 0),
+    )
+
+    accent_draw = ImageDraw.Draw(accent_layer)
+
+    accent_draw.polygon(
+        [
+            (int(width * 0.68), 0),
+            (width, 0),
+            (width, int(height * 0.36)),
+            (int(width * 0.86), int(height * 0.31)),
+        ],
+        fill=(*theme["accent"], 42),
+    )
+
+    canvas.alpha_composite(accent_layer)
+
+    draw = ImageDraw.Draw(canvas)
+
+    draw_eyebrow(
+        draw,
+        content["badge"],
+        (margin, int(height * 0.06)),
+        theme,
+    )
+
+    if is_tall:
+        photo_box = (
+            int(width * 0.07),
+            int(height * 0.15),
+            int(width * 0.93),
+            int(height * 0.57),
+        )
+
+        headline_y = int(height * 0.63)
+    else:
+        photo_box = (
+            int(width * 0.18),
+            int(height * 0.12),
+            int(width * 0.82),
+            int(height * 0.60),
+        )
+
+        headline_y = int(height * 0.66)
+
+    place_product(
+        canvas,
+        photo,
+        photo_box,
+        theme,
+        radius=12,
+        padding=18,
+        background=theme["secondary"],
+        shadow=True,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+
+    # Aksen garis tipis untuk menambah ritme visual.
+    draw.line(
+        (
+            margin,
+            headline_y - 20,
+            width - margin,
+            headline_y - 20,
+        ),
+        fill=theme["accent"],
+        width=3,
+    )
+
+    font = fit_font(
+        draw,
+        content["headline"],
+        width - margin * 2,
+        56,
+        min_size=36,
+        bold=True,
+    )
+
+    end_y = draw_text_block(
+        draw,
+        content["headline"],
+        (margin, headline_y),
+        font,
+        theme["text"],
+        width - margin * 2,
+        max_lines=2,
+        line_spacing=1.1,
+    )
+
+    draw_text_block(
+        draw,
+        content["supporting"],
+        (
+            margin,
+            end_y + 16,
+        ),
+        load_font(23),
+        theme["muted"],
+        width - margin * 2,
+        max_lines=2,
+    )
+
+    draw_cta_minimal(
+        draw,
+        content["cta"],
+        (
+            margin,
+            int(height * 0.93),
+        ),
+        theme,
+    )
+
+
+# ============================================================
+# LAYOUT DISPATCHER
 # ============================================================
 
 def render_layout(
@@ -671,569 +1590,38 @@ def render_layout(
     theme,
     layout,
 ):
-    width, height = canvas.size
-
-    draw = ImageDraw.Draw(canvas)
-
-    is_tall = height > width * 1.3
-
-    margin = int(width * 0.075)
-
-    headline = str(
-        data.get("headline")
-        or "Pilihan Produk Menarik"
+    content = get_content(
+        data,
+        *canvas.size,
     )
 
-    supporting = str(
-        data.get("supporting_text")
-        or ""
-    )
-
-    badge = str(
-        data.get("badge_text")
-        or data.get("creative_concept")
-        or "Pilihan Favorit"
-    )
-
-    cta = str(
-        data.get("cta")
-        or "Lihat Detail Produk"
-    )
-
-    typography = str(
-        data.get("typography_style")
-        or "clean_modern"
-    ).lower()
-
-    serif = typography == "serif_luxury"
-
-    uppercase = typography in (
-        "editorial_bold",
-        "tech_condensed",
-    )
-
-    if uppercase:
-        headline = headline.upper()
-
-    # --------------------------------------------------------
-    # 1. PREMIUM / CENTERED EDITORIAL
-    # --------------------------------------------------------
-
-    if layout == "premium_beauty_editorial":
-        draw_badge(
-            draw,
-            badge,
-            (width // 2 - 130, int(height * 0.055)),
-            theme,
-        )
-
-        photo_width = int(width * 0.56)
-        photo_height = int(height * 0.40)
-
-        px = (width - photo_width) // 2
-        py = int(height * 0.16)
-
-        place_product(
-            canvas,
-            photo,
-            (
-                px,
-                py,
-                px + photo_width,
-                py + photo_height,
-            ),
-            theme,
-            radius=photo_width // 2 if False else 32,
-            fit_mode="contain",
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        draw_text(
-            draw,
-            headline,
-            (width // 2, int(height * 0.62)),
-            load_font(52, bold=True, serif=True),
-            theme["text"],
-            int(width * 0.82),
-            max_lines=2,
-            align="center",
-        )
-
-        draw_text(
-            draw,
-            supporting,
-            (width // 2, int(height * 0.75)),
-            load_font(27, serif=serif),
-            theme["muted"],
-            int(width * 0.78),
-            max_lines=3,
-            align="center",
-        )
-
-        draw_cta(
-            draw,
-            cta,
-            (
-                int(width * 0.17),
-                int(height * 0.88),
-                int(width * 0.83),
-                int(height * 0.95),
-            ),
-            theme,
-        )
-
-    # --------------------------------------------------------
-    # 2. LIFESTYLE / SPLIT COMPOSITION
-    # --------------------------------------------------------
-
-    elif layout == "lifestyle_split_warm":
-        if is_tall:
-            photo_box = (
-                margin,
-                int(height * 0.06),
-                width - margin,
-                int(height * 0.51),
-            )
-
-            text_y = int(height * 0.57)
-
-        else:
-            photo_box = (
-                int(width * 0.43),
-                int(height * 0.12),
-                int(width * 0.94),
-                int(height * 0.78),
-            )
-
-            text_y = int(height * 0.14)
-
-        place_product(
-            canvas,
-            photo,
-            photo_box,
-            theme,
-            radius=32,
-            fit_mode="contain",
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        draw_badge(
-            draw,
-            badge,
-            (margin, text_y),
-            theme,
-        )
-
-        text_width = (
-            int(width * 0.84)
-            if is_tall
-            else int(width * 0.39)
-        )
-
-        text_x = margin
-
-        y = draw_text(
-            draw,
-            headline,
-            (text_x, text_y + 75),
-            load_font(48, bold=True, serif=serif),
-            theme["text"],
-            text_width,
-            max_lines=3,
-        )
-
-        draw_text(
-            draw,
-            supporting,
-            (text_x, y + 18),
-            load_font(27),
-            theme["muted"],
-            text_width,
-            max_lines=4 if is_tall else 3,
-        )
-
-        draw_cta(
-            draw,
-            cta,
-            (
-                margin,
-                int(height * 0.87),
-                int(width * 0.55) if not is_tall else width - margin,
-                int(height * 0.94),
-            ),
-            theme,
-        )
-
-    # --------------------------------------------------------
-    # 3. EDITORIAL / MAGAZINE
-    # --------------------------------------------------------
-
-    elif layout == "editorial_fashion_magazine":
-        top = int(height * 0.05)
-
-        draw.text(
-            (margin, top),
-            badge.upper()[:28],
-            font=load_font(23, bold=True),
-            fill=theme["accent"],
-        )
-
-        draw.line(
-            (
-                margin,
-                top + 42,
-                width - margin,
-                top + 42,
-            ),
-            fill=theme["text"],
-            width=3,
-        )
-
-        y = draw_text(
-            draw,
-            headline,
-            (margin, top + 65),
-            load_font(52, bold=True, serif=True),
-            theme["text"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        photo_top = y + 20
-        photo_bottom = int(height * 0.73)
-
-        draw.rectangle(
-            (
-                margin + 20,
-                photo_top + 20,
-                width - margin,
-                photo_bottom + 15,
-            ),
-            fill=theme["accent"],
-        )
-
-        place_product(
-            canvas,
-            photo,
-            (
-                margin,
-                photo_top,
-                width - margin - 22,
-                photo_bottom,
-            ),
-            theme,
-            radius=8,
-            fit_mode="contain",
-            shadow=False,
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        draw_text(
-            draw,
-            supporting,
-            (margin, photo_bottom + 35),
-            load_font(26),
-            theme["muted"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        draw_cta(
-            draw,
-            cta.upper(),
-            (
-                margin,
-                int(height * 0.88),
-                width - margin,
-                int(height * 0.95),
-            ),
-            theme,
-        )
-
-    # --------------------------------------------------------
-    # 4. FUTURISTIC / TECH
-    # --------------------------------------------------------
-
-    elif layout == "futuristic_tech_hud":
-        draw.text(
-            (margin, int(height * 0.055)),
-            badge.upper()[:30],
-            font=load_font(23, bold=True),
-            fill=theme["accent"],
-        )
-
-        photo_box = (
-            int(width * 0.13),
-            int(height * 0.15),
-            int(width * 0.87),
-            int(height * 0.57),
-        )
-
-        place_product(
-            canvas,
-            photo,
-            photo_box,
-            theme,
-            radius=18,
-            fit_mode="contain",
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        left, top, right, bottom = photo_box
-
-        length = 38
-
-        for x, y, dx, dy in [
-            (left, top, 1, 1),
-            (right, top, -1, 1),
-            (left, bottom, 1, -1),
-            (right, bottom, -1, -1),
-        ]:
-            draw.line(
-                (
-                    x,
-                    y,
-                    x + dx * length,
-                    y,
-                ),
-                fill=theme["accent"],
-                width=5,
-            )
-
-            draw.line(
-                (
-                    x,
-                    y,
-                    x,
-                    y + dy * length,
-                ),
-                fill=theme["accent"],
-                width=5,
-            )
-
-        draw_text(
-            draw,
-            headline,
-            (margin, int(height * 0.63)),
-            load_font(48, bold=True),
-            theme["text"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        draw_text(
-            draw,
-            supporting,
-            (margin, int(height * 0.76)),
-            load_font(27),
-            theme["muted"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        draw_cta(
-            draw,
-            cta,
-            (
-                margin,
-                int(height * 0.88),
-                width - margin,
-                int(height * 0.95),
-            ),
-            theme,
-        )
-
-    # --------------------------------------------------------
-    # 5. COZY / PRODUCT CARD
-    # --------------------------------------------------------
-
-    elif layout == "cozy_home_card":
-        outer = int(width * 0.055)
-
-        draw.rounded_rectangle(
-            (
-                outer,
-                int(height * 0.045),
-                width - outer,
-                int(height * 0.955),
-            ),
-            radius=45,
-            fill=theme["secondary"],
-            outline=theme["accent"],
-            width=3,
-        )
-
-        inner = int(width * 0.105)
-
-        photo_top = int(height * 0.09)
-        photo_bottom = int(height * 0.54)
-
-        place_product(
-            canvas,
-            photo,
-            (
-                inner,
-                photo_top,
-                width - inner,
-                photo_bottom,
-            ),
-            theme,
-            radius=30,
-            fit_mode="contain",
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        draw_badge(
-            draw,
-            badge,
-            (inner, int(height * 0.59)),
-            theme,
-        )
-
-        y = draw_text(
-            draw,
-            headline,
-            (inner, int(height * 0.66)),
-            load_font(47, bold=True, serif=serif),
-            theme["on_secondary"],
-            width - inner * 2,
-            max_lines=2,
-        )
-
-        draw_text(
-            draw,
-            supporting,
-            (inner, y + 10),
-            load_font(26),
-            theme["muted"],
-            width - inner * 2,
-            max_lines=2,
-        )
-
-        draw_cta(
-            draw,
-            cta,
-            (
-                inner,
-                int(height * 0.865),
-                width - inner,
-                int(height * 0.93),
-            ),
-            theme,
-        )
-
-    # --------------------------------------------------------
-    # 6. CREATIVE PROMO
-    # --------------------------------------------------------
-
-    elif layout == "creative_promo_pop":
-        draw.polygon(
-            [
-                (0, 0),
-                (width, 0),
-                (width, int(height * 0.24)),
-                (0, int(height * 0.32)),
-            ],
-            fill=theme["accent"],
-        )
-
-        draw_badge(
-            draw,
-            badge,
-            (margin, int(height * 0.055)),
-            {
-                **theme,
-                "accent": theme["text"],
-                "on_accent": contrast_color(theme["text"]),
-            },
-        )
-
-        photo_box = (
-            int(width * 0.14),
-            int(height * 0.15),
-            int(width * 0.86),
-            int(height * 0.57),
-        )
-
-        draw.rounded_rectangle(
-            (
-                photo_box[0] + 18,
-                photo_box[1] + 18,
-                photo_box[2] + 18,
-                photo_box[3] + 18,
-            ),
-            radius=28,
-            fill=theme["text"],
-        )
-
-        place_product(
-            canvas,
-            photo,
-            photo_box,
-            theme,
-            radius=28,
-            fit_mode="contain",
-            shadow=False,
-        )
-
-        draw = ImageDraw.Draw(canvas)
-
-        draw_text(
-            draw,
-            headline,
-            (margin, int(height * 0.62)),
-            load_font(50, bold=True),
-            theme["text"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        draw_text(
-            draw,
-            supporting,
-            (margin, int(height * 0.75)),
-            load_font(27),
-            theme["muted"],
-            width - margin * 2,
-            max_lines=2,
-        )
-
-        draw_cta(
-            draw,
-            cta,
-            (
-                margin,
-                int(height * 0.87),
-                width - margin,
-                int(height * 0.95),
-            ),
-            theme,
-        )
-
-    else:
+    renderers = {
+        "premium_beauty_editorial": render_premium_editorial,
+        "lifestyle_split_warm": render_lifestyle_split,
+        "editorial_fashion_magazine": render_fashion_magazine,
+        "futuristic_tech_hud": render_contemporary,
+        "cozy_home_card": render_warm_lifestyle,
+        "creative_promo_pop": render_creative_campaign,
+    }
+
+    renderer = renderers.get(layout)
+
+    if renderer is None:
         raise ValueError(
             f"Layout tidak dikenal: {layout}"
         )
+
+    renderer(
+        canvas,
+        photo,
+        theme,
+        content,
+    )
 
 
 # ============================================================
 # MAIN RENDERER
 # ============================================================
-
-LAYOUT_RENDERERS = {
-    "premium_beauty_editorial",
-    "lifestyle_split_warm",
-    "editorial_fashion_magazine",
-    "futuristic_tech_hud",
-    "cozy_home_card",
-    "creative_promo_pop",
-}
-
 
 def render_design(
     asset_id: UUID,
@@ -1241,13 +1629,14 @@ def render_design(
     ai_product_visual_bytes: bytes | None = None,
 ) -> str:
     """
-    Render desain promosi berdasarkan blueprint Design Agent.
+    Render desain promosi dengan pendekatan editorial modern.
 
-    Catatan:
-    - Foto produk harus berasal dari hasil generasi Gemini.
-    - Foto asli Shopee tidak ditempel langsung.
-    - Jika visual Gemini gagal, proses dihentikan.
-    - Tidak ada placeholder FOTO PRODUK.
+    Kompatibilitas:
+    - Fungsi tetap bernama render_design.
+    - Parameter tetap kompatibel dengan Design Agent.
+    - Enam layout lama tetap didukung.
+    - Foto produk harus tersedia dan valid.
+    - Foto produk tidak diubah proporsinya.
     """
 
     if not isinstance(design_data, dict):
@@ -1257,7 +1646,7 @@ def render_design(
 
     aspect_ratio = str(
         design_data.get("aspect_ratio") or "1:1"
-    )
+    ).strip()
 
     if aspect_ratio not in CANVAS_SIZES:
         aspect_ratio = "1:1"
@@ -1270,59 +1659,38 @@ def render_design(
         or "lifestyle_split_warm"
     ).strip().lower()
 
-    if layout not in LAYOUT_RENDERERS:
+    if layout not in SUPPORTED_LAYOUTS:
         raise ValueError(
             f"Layout tidak didukung: {layout}"
         )
 
-    # Validasi visual produk sebelum membuat desain.
+    # Validasi foto produk.
     product_photo = load_product_visual(
         ai_product_visual_bytes
     )
 
     theme = extract_theme(design_data)
 
+    # Background utama.
     canvas = create_background(
         width,
         height,
         theme,
     )
 
-    decoration_style = str(
-        design_data.get("background_style")
-        or design_data.get("background_motifs")
-        or "organic"
-    ).lower()
-
-    if isinstance(
-        design_data.get("background_motifs"),
-        list,
-    ):
-        motifs = design_data["background_motifs"]
-
-        decoration_style = (
-            str(motifs[0]).lower()
-            if motifs
-            else "organic"
-        )
-
-    if "grid" in decoration_style:
-        decoration_style = "geometric"
-    elif "minimal" in decoration_style:
-        decoration_style = "minimal"
-    elif "editorial" in decoration_style:
-        decoration_style = "editorial"
-    elif "organic" in decoration_style or "wave" in decoration_style:
-        decoration_style = "organic"
-    else:
-        decoration_style = "geometric"
-
-    canvas = draw_decoration(
+    # Dekorasi cahaya lembut berdasarkan warna aksen.
+    add_soft_glow(
         canvas,
-        theme,
-        decoration_style,
+        (
+            int(width * 0.92),
+            int(height * 0.12),
+        ),
+        int(width * 0.30),
+        theme["accent"],
+        opacity=14,
     )
 
+    # Komposisi layout.
     render_layout(
         canvas=canvas,
         data=design_data,
@@ -1331,6 +1699,13 @@ def render_design(
         layout=layout,
     )
 
+    # Grain sangat tipis.
+    add_grain(
+        canvas,
+        opacity=5,
+    )
+
+    # Simpan hasil.
     os.makedirs(
         OUTPUT_DIR,
         exist_ok=True,
@@ -1341,7 +1716,9 @@ def render_design(
         f"{asset_id}.png",
     )
 
-    canvas.save(
+    final_image = canvas.convert("RGB")
+
+    final_image.save(
         output_path,
         format="PNG",
         optimize=True,
@@ -1352,10 +1729,21 @@ def render_design(
             "File hasil desain gagal dibuat."
         )
 
-    if os.path.getsize(output_path) < 10_000:
+    file_size = os.path.getsize(output_path)
+
+    if file_size < 10_000:
         raise RuntimeError(
             "File hasil desain terlalu kecil atau tidak valid."
         )
+
+    # Validasi ulang hasil PNG.
+    try:
+        with Image.open(output_path) as check:
+            check.verify()
+    except Exception as exc:
+        raise RuntimeError(
+            f"File hasil render tidak valid: {exc}"
+        ) from exc
 
     print(
         f"Design rendered successfully: {output_path}"
@@ -1367,6 +1755,10 @@ def render_design(
 
     print(
         f"Product visual: {product_photo.size}"
+    )
+
+    print(
+        f"Output size: {file_size} bytes"
     )
 
     return output_path
