@@ -363,27 +363,112 @@ def _prepare_cloudflare_reference(
 # CLOUDFLARE IMAGE GENERATION
 # =========================================================
 
-
 def _build_cloudflare_prompt(original_prompt: str = "") -> str:
     """
-    Prompt khusus Cloudflare FLUX.2 Klein 9B.
+    Membuat prompt Cloudflare berdasarkan arahan Design Agent.
 
-    Menggunakan instruksi positif dan ringkas agar lebih
-    sederhana, sambil mempertahankan identitas produk
-    berdasarkan foto referensi.
+    Mengambil arahan kreatif yang relevan tanpa membawa
+    seluruh instruksi panjang Gemini, khususnya daftar
+    larangan dan instruksi yang tidak diperlukan.
     """
 
-    return (
-        "Create a realistic, premium commercial product photograph "
-        "based on the provided reference image. "
-        "Keep the same product identity, recognizable shape, "
-        "proportions, colors, materials, and important visual details. "
-        "Present the product clearly as the main subject. "
-        "Place it in an elegant and realistic environment with "
-        "professional photography lighting and a refined composition. "
-        "Make the result look like a high-quality commercial product photo."
+    def extract_section(
+        source: str,
+        heading: str,
+    ) -> str:
+        pattern = (
+            rf"^{re.escape(heading)}:\s*\n"
+            rf"(.*?)"
+            rf"(?=^[A-Z][A-Z _-]*:\s*$|\Z)"
+        )
+
+        match = re.search(
+            pattern,
+            source,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+
+        if not match:
+            return ""
+
+        return re.sub(
+            r"\s+",
+            " ",
+            match.group(1),
+        ).strip()[:700]
+
+    sections = {
+        "Product": extract_section(
+            original_prompt, "PRODUCT"
+        ),
+        "Creative concept": extract_section(
+            original_prompt, "CREATIVE CONCEPT"
+        ),
+        "Art direction": extract_section(
+            original_prompt, "ART DIRECTION"
+        ),
+        "Composition": extract_section(
+            original_prompt, "OBJECT COMPOSITION"
+        ),
+        "Environment": extract_section(
+            original_prompt, "BACKGROUND"
+        ),
+        "Lighting": extract_section(
+            original_prompt, "LIGHTING"
+        ),
+        "Camera angle": extract_section(
+            original_prompt, "CAMERA ANGLE"
+        ),
+        "Color direction": extract_section(
+            original_prompt, "COLOR DIRECTION"
+        ),
+        "Additional direction": extract_section(
+            original_prompt, "ADDITIONAL VISUAL DIRECTION"
+        ),
+    }
+
+    creative_direction = "\n".join(
+        f"{key}: {value}"
+        for key, value in sections.items()
+        if value
     )
 
+    return f"""
+        Create one high-quality, realistic commercial product photograph.
+
+        PRODUCT IDENTITY:
+        Use the attached reference image as the primary source
+        for the physical identity of the product.
+
+        Preserve the product's recognizable shape, proportions,
+        colors, materials, surface texture, construction,
+        and visible details.
+
+        Do not replace the product with another product.
+        Do not invent product features or accessories.
+
+        CREATIVE ART DIRECTION:
+        {creative_direction}
+
+        PHOTOGRAPHY QUALITY:
+        Create a visually rich and professionally art-directed
+        commercial photograph.
+
+        Use realistic environmental details, natural depth,
+        balanced composition, believable shadows,
+        professional lighting, and realistic reflections.
+
+        The product must remain clearly recognizable
+        and be the main subject of the image.
+
+        Create a new photographic environment based on
+        the creative direction above.
+
+        The final result must look like a real commercial
+        product campaign photograph, not a graphic design template.
+
+        Generate one complete image filling the entire canvas.
+        """.strip()
 
 def generate_cloudflare_image(
     prompt: str,
@@ -393,10 +478,11 @@ def generate_cloudflare_image(
     """
     Cloudflare FLUX.2 Klein 9B.
 
-    Jika terjadi error 3030 saat menggunakan foto produk:
-    - Jalankan tes diagnosis tanpa foto referensi.
-    - Catat apakah prompt dapat diproses tanpa foto.
-    - Jangan gunakan hasil diagnosis untuk publikasi.
+    - Menggunakan konsep kreatif dari Design Agent.
+    - Mempertahankan foto referensi produk.
+    - Menangani error 3030 secara khusus.
+    - Tidak menggunakan gambar diagnosis sebagai aset produksi.
+    - Tidak menganggap respons gagal sebagai gambar berhasil.
     """
 
     if not is_cloudflare_image_fallback_enabled():
@@ -409,13 +495,12 @@ def generate_cloudflare_image(
     if not account_id or not api_token:
         print(
             "Cloudflare Image Fallback gagal: "
-            "CLOUDFLARE_ACCOUNT_ID atau "
-            "CLOUDFLARE_API_TOKEN belum dikonfigurasi."
+            "Account ID atau API Token belum dikonfigurasi."
         )
         return None
 
     if not prompt or not prompt.strip():
-        print("Cloudflare Image Fallback dilewati: prompt kosong.")
+        print("Cloudflare dilewati: prompt kosong.")
         return None
 
     endpoint = (
@@ -427,10 +512,7 @@ def generate_cloudflare_image(
 
     cloudflare_prompt = _build_cloudflare_prompt(prompt)
 
-    def submit_request(
-        include_reference: bool,
-    ) -> httpx.Response:
-
+    def submit_request() -> httpx.Response:
         data = {
             "prompt": cloudflare_prompt,
             "width": str(width),
@@ -440,7 +522,7 @@ def generate_cloudflare_image(
 
         files = None
 
-        if include_reference and reference_image_bytes:
+        if reference_image_bytes:
             reference_bytes = _prepare_cloudflare_reference(
                 reference_image_bytes
             )
@@ -463,49 +545,7 @@ def generate_cloudflare_image(
             timeout=90.0,
         )
 
-    def extract_result_image(
-        response: httpx.Response,
-    ) -> bytes:
-
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Cloudflare HTTP {response.status_code}: "
-                f"{response.text[:500]}"
-            )
-
-        payload = response.json()
-
-        if not payload.get("success"):
-            raise RuntimeError(
-                "Cloudflare mengembalikan success=false: "
-                f"{str(payload.get('errors') or payload)[:500]}"
-            )
-
-        result = payload.get("result") or {}
-        encoded_image = result.get("image")
-
-        if not encoded_image:
-            raise RuntimeError(
-                "Cloudflare tidak mengembalikan result.image."
-            )
-
-        image_bytes = base64.b64decode(
-            encoded_image,
-            validate=True,
-        )
-
-        if not _is_valid_image_bytes(image_bytes):
-            raise RuntimeError(
-                "Cloudflare menghasilkan data gambar tidak valid."
-            )
-
-        return image_bytes
-
     try:
-        # -------------------------------------------------
-        # TAHAP 1: GENERATE DENGAN FOTO PRODUK
-        # -------------------------------------------------
-
         print(
             "Cloudflare Image Generation dimulai: "
             f"model={CLOUDFLARE_IMAGE_MODEL}, "
@@ -513,106 +553,128 @@ def generate_cloudflare_image(
             f"reference={bool(reference_image_bytes)}"
         )
 
-        response = submit_request(
-            include_reference=bool(reference_image_bytes)
-        )
+        response = submit_request()
+
+        # -------------------------------------------------
+        # 1. PERIKSA ERROR MODERASI 3030
+        # -------------------------------------------------
 
         try:
-            image_bytes = extract_result_image(response)
+            payload = response.json()
+        except Exception:
+            payload = {}
 
+        errors = payload.get("errors") or []
+
+        is_flagged = any(
+            str(error.get("code")) == "3030"
+            for error in errors
+            if isinstance(error, dict)
+        )
+
+        if is_flagged:
             print(
-                "Cloudflare Image Fallback berhasil: "
-                f"format={_detect_image_mime_type(image_bytes)}, "
-                f"size={len(image_bytes)} bytes."
+                "Cloudflare menolak permintaan gambar "
+                "dengan error 3030."
             )
 
-            return image_bytes
-
-        except Exception as original_error:
-
-            # ---------------------------------------------
-            # DETEKSI ERROR 3030
-            # ---------------------------------------------
-
-            response_text = response.text[:2000]
-
-            try:
-                error_payload = response.json()
-                errors = error_payload.get("errors") or []
-
-                is_flagged = any(
-                    str(error.get("code")) == "3030"
-                    for error in errors
-                    if isinstance(error, dict)
-                )
-
-            except Exception:
-                is_flagged = (
-                    "3030" in response_text
-                    or "output has been flagged" in response_text.lower()
-                )
-
-            if not is_flagged or not reference_image_bytes:
-                raise original_error
-
             print(
-                "Cloudflare mendeteksi error 3030 saat "
-                "menggunakan foto produk. "
-                "Memulai tes diagnosis tanpa foto referensi."
+                "Gambar tidak digunakan dan tidak disimpan. "
+                "Periksa kesesuaian prompt dan foto referensi "
+                "dengan kebijakan penyedia."
             )
 
-            # ---------------------------------------------
-            # TAHAP 2: TES TANPA FOTO REFERENSI
-            # ---------------------------------------------
-
-            try:
-                diagnostic_response = submit_request(
-                    include_reference=False
-                )
-
-                diagnostic_image = extract_result_image(
-                    diagnostic_response
-                )
-
-                # Hasil tes hanya untuk diagnosis.
-                # Tidak dikembalikan ke Design Agent.
-
-                print(
-                    "DIAGNOSIS CLOUDFLARE: BERHASIL. "
-                    "Prompt dapat diproses tanpa foto referensi. "
-                    "Kemungkinan masalah berada pada foto referensi "
-                    "atau kombinasi foto dan prompt."
-                )
-
-                print(
-                    "Gambar diagnosis dibuang dan tidak digunakan "
-                    "sebagai hasil produksi. "
-                    f"Size={len(diagnostic_image)} bytes."
-                )
-
-            except Exception as diagnostic_error:
-
-                print(
-                    "DIAGNOSIS CLOUDFLARE: GAGAL. "
-                    "Prompt tanpa foto referensi juga tidak berhasil. "
-                    "Penyebab belum dapat dipastikan. "
-                    f"Detail: {str(diagnostic_error)[:400]}"
-                )
-
-            # Jangan mengembalikan gambar diagnosis.
-            # Design Agent tetap menerima None jika gambar
-            # produksi dengan foto referensi gagal.
-
+            # Jangan mencoba menggunakan gambar tanpa referensi.
+            # Jangan menggunakan hasil diagnosis sebagai aset.
             return None
+
+        # -------------------------------------------------
+        # 2. PERIKSA STATUS HTTP
+        # -------------------------------------------------
+
+        if response.status_code != 200:
+            print(
+                "Cloudflare HTTP error: "
+                f"status={response.status_code}, "
+                f"detail={response.text[:400]}"
+            )
+            return None
+
+        # -------------------------------------------------
+        # 3. PERIKSA STATUS API
+        # -------------------------------------------------
+
+        if not payload.get("success"):
+            print(
+                "Cloudflare mengembalikan success=false: "
+                f"{str(errors or payload)[:400]}"
+            )
+            return None
+
+        # -------------------------------------------------
+        # 4. AMBIL GAMBAR
+        # -------------------------------------------------
+
+        result = payload.get("result") or {}
+        encoded_image = result.get("image")
+
+        if not encoded_image:
+            print(
+                "Cloudflare tidak mengembalikan result.image."
+            )
+            return None
+
+        try:
+            image_bytes = base64.b64decode(
+                encoded_image,
+                validate=True,
+            )
+        except (
+            binascii.Error,
+            ValueError,
+        ):
+            print(
+                "Cloudflare mengembalikan data base64 "
+                "yang tidak valid."
+            )
+            return None
+
+        if not _is_valid_image_bytes(image_bytes):
+            print(
+                "Cloudflare menghasilkan file "
+                "yang bukan gambar valid."
+            )
+            return None
+
+        print(
+            "Cloudflare Image Fallback berhasil: "
+            f"format={_detect_image_mime_type(image_bytes)}, "
+            f"size={len(image_bytes)} bytes."
+        )
+
+        return image_bytes
+
+    except httpx.TimeoutException:
+        print(
+            "Cloudflare Image Fallback timeout "
+            "setelah 90 detik."
+        )
+        return None
+
+    except httpx.RequestError as exc:
+        print(
+            "Cloudflare koneksi gagal: "
+            f"{str(exc)[:400]}"
+        )
+        return None
 
     except Exception as exc:
         print(
             "Cloudflare Image Fallback gagal: "
-            f"{str(exc)[:500]}"
+            f"{str(exc)[:400]}"
         )
-
         return None
-
+    
 # =========================================================
 # GEMINI TEXT GENERATION
 # =========================================================
