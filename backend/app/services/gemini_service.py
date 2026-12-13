@@ -363,6 +363,27 @@ def _prepare_cloudflare_reference(
 # CLOUDFLARE IMAGE GENERATION
 # =========================================================
 
+
+def _build_cloudflare_prompt(original_prompt: str = "") -> str:
+    """
+    Prompt khusus Cloudflare FLUX.2 Klein 9B.
+
+    Menggunakan instruksi positif dan ringkas agar lebih
+    sederhana, sambil mempertahankan identitas produk
+    berdasarkan foto referensi.
+    """
+
+    return (
+        "Create a realistic, premium commercial product photograph "
+        "based on the provided reference image. "
+        "Keep the same product identity, recognizable shape, "
+        "proportions, colors, materials, and important visual details. "
+        "Present the product clearly as the main subject. "
+        "Place it in an elegant and realistic environment with "
+        "professional photography lighting and a refined composition. "
+        "Make the result look like a high-quality commercial product photo."
+    )
+
 def generate_cloudflare_image(
     prompt: str,
     aspect_ratio: str = "1:1",
@@ -436,7 +457,7 @@ def generate_cloudflare_image(
         }
 
         data = {
-            "prompt": prompt,
+            "prompt": _build_cloudflare_prompt(prompt),
             "width": str(width),
             "height": str(height),
             "guidance": "4",
@@ -666,7 +687,9 @@ def generate_image(
     - Gemini Image Gen dinonaktifkan.
     - Gemini tidak menghasilkan data gambar valid.
 
-    Kedua provider menggunakan prompt desain yang sama.
+    Gemini menggunakan prompt desain lengkap.
+    Cloudflare menggunakan prompt khusus yang lebih ringkas.
+    Foto produk tetap dikirim sebagai referensi visual.
     Foto produk tetap dikirim sebagai referensi visual.
 
     Mengembalikan:
