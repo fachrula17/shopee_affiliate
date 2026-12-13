@@ -384,33 +384,27 @@ def _build_cloudflare_prompt(original_prompt: str = "") -> str:
         "Make the result look like a high-quality commercial product photo."
     )
 
+
 def generate_cloudflare_image(
     prompt: str,
     aspect_ratio: str = "1:1",
     reference_image_bytes: bytes | None = None,
 ) -> bytes | None:
     """
-    Menghasilkan gambar menggunakan Cloudflare Workers AI.
+    Cloudflare FLUX.2 Klein 9B.
 
-    Model:
-        FLUX.2 Klein 9B
-
-    Foto produk digunakan sebagai referensi visual.
+    Jika terjadi error 3030 saat menggunakan foto produk:
+    - Jalankan tes diagnosis tanpa foto referensi.
+    - Catat apakah prompt dapat diproses tanpa foto.
+    - Jangan gunakan hasil diagnosis untuk publikasi.
     """
 
     if not is_cloudflare_image_fallback_enabled():
-        print(
-            "Cloudflare Image Fallback tidak aktif."
-        )
+        print("Cloudflare Image Fallback tidak aktif.")
         return None
 
-    account_id = os.getenv(
-        "CLOUDFLARE_ACCOUNT_ID"
-    )
-
-    api_token = os.getenv(
-        "CLOUDFLARE_API_TOKEN"
-    )
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
 
     if not account_id or not api_token:
         print(
@@ -421,17 +415,7 @@ def generate_cloudflare_image(
         return None
 
     if not prompt or not prompt.strip():
-        print(
-            "Cloudflare Image Fallback dilewati: "
-            "prompt kosong."
-        )
-        return None
-
-    if not reference_image_bytes:
-        print(
-            "Cloudflare Image Fallback dilewati: "
-            "foto referensi produk tidak tersedia."
-        )
+        print("Cloudflare Image Fallback dilewati: prompt kosong.")
         return None
 
     endpoint = (
@@ -439,31 +423,37 @@ def generate_cloudflare_image(
         f"{account_id}/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
     )
 
-    width, height = _cloudflare_dimensions(
-        aspect_ratio
-    )
+    width, height = _cloudflare_dimensions(aspect_ratio)
 
-    try:
-        reference_bytes = _prepare_cloudflare_reference(
-            reference_image_bytes
-        )
+    cloudflare_prompt = _build_cloudflare_prompt(prompt)
 
-        files = {
-            "input_image_0": (
-                "product_reference.jpg",
-                reference_bytes,
-                "image/jpeg",
-            )
-        }
+    def submit_request(
+        include_reference: bool,
+    ) -> httpx.Response:
 
         data = {
-            "prompt": _build_cloudflare_prompt(prompt),
+            "prompt": cloudflare_prompt,
             "width": str(width),
             "height": str(height),
             "guidance": "4",
         }
 
-        response = httpx.post(
+        files = None
+
+        if include_reference and reference_image_bytes:
+            reference_bytes = _prepare_cloudflare_reference(
+                reference_image_bytes
+            )
+
+            files = {
+                "input_image_0": (
+                    "product_reference.jpg",
+                    reference_bytes,
+                    "image/jpeg",
+                )
+            }
+
+        return httpx.post(
             endpoint,
             headers={
                 "Authorization": f"Bearer {api_token}",
@@ -472,6 +462,10 @@ def generate_cloudflare_image(
             files=files,
             timeout=90.0,
         )
+
+    def extract_result_image(
+        response: httpx.Response,
+    ) -> bytes:
 
         if response.status_code != 200:
             raise RuntimeError(
@@ -488,7 +482,6 @@ def generate_cloudflare_image(
             )
 
         result = payload.get("result") or {}
-
         encoded_image = result.get("image")
 
         if not encoded_image:
@@ -503,18 +496,114 @@ def generate_cloudflare_image(
 
         if not _is_valid_image_bytes(image_bytes):
             raise RuntimeError(
-                "Cloudflare menghasilkan data gambar "
-                "yang tidak valid."
+                "Cloudflare menghasilkan data gambar tidak valid."
             )
 
+        return image_bytes
+
+    try:
+        # -------------------------------------------------
+        # TAHAP 1: GENERATE DENGAN FOTO PRODUK
+        # -------------------------------------------------
+
         print(
-            "Cloudflare Image Fallback berhasil: "
+            "Cloudflare Image Generation dimulai: "
             f"model={CLOUDFLARE_IMAGE_MODEL}, "
-            f"format={_detect_image_mime_type(image_bytes)}, "
-            f"size={len(image_bytes)} bytes."
+            f"ratio={aspect_ratio}, "
+            f"reference={bool(reference_image_bytes)}"
         )
 
-        return image_bytes
+        response = submit_request(
+            include_reference=bool(reference_image_bytes)
+        )
+
+        try:
+            image_bytes = extract_result_image(response)
+
+            print(
+                "Cloudflare Image Fallback berhasil: "
+                f"format={_detect_image_mime_type(image_bytes)}, "
+                f"size={len(image_bytes)} bytes."
+            )
+
+            return image_bytes
+
+        except Exception as original_error:
+
+            # ---------------------------------------------
+            # DETEKSI ERROR 3030
+            # ---------------------------------------------
+
+            response_text = response.text[:2000]
+
+            try:
+                error_payload = response.json()
+                errors = error_payload.get("errors") or []
+
+                is_flagged = any(
+                    str(error.get("code")) == "3030"
+                    for error in errors
+                    if isinstance(error, dict)
+                )
+
+            except Exception:
+                is_flagged = (
+                    "3030" in response_text
+                    or "output has been flagged" in response_text.lower()
+                )
+
+            if not is_flagged or not reference_image_bytes:
+                raise original_error
+
+            print(
+                "Cloudflare mendeteksi error 3030 saat "
+                "menggunakan foto produk. "
+                "Memulai tes diagnosis tanpa foto referensi."
+            )
+
+            # ---------------------------------------------
+            # TAHAP 2: TES TANPA FOTO REFERENSI
+            # ---------------------------------------------
+
+            try:
+                diagnostic_response = submit_request(
+                    include_reference=False
+                )
+
+                diagnostic_image = extract_result_image(
+                    diagnostic_response
+                )
+
+                # Hasil tes hanya untuk diagnosis.
+                # Tidak dikembalikan ke Design Agent.
+
+                print(
+                    "DIAGNOSIS CLOUDFLARE: BERHASIL. "
+                    "Prompt dapat diproses tanpa foto referensi. "
+                    "Kemungkinan masalah berada pada foto referensi "
+                    "atau kombinasi foto dan prompt."
+                )
+
+                print(
+                    "Gambar diagnosis dibuang dan tidak digunakan "
+                    "sebagai hasil produksi. "
+                    f"Size={len(diagnostic_image)} bytes."
+                )
+
+            except Exception as diagnostic_error:
+
+                print(
+                    "DIAGNOSIS CLOUDFLARE: GAGAL. "
+                    "Prompt tanpa foto referensi juga tidak berhasil. "
+                    "Penyebab belum dapat dipastikan. "
+                    f"Detail: {str(diagnostic_error)[:400]}"
+                )
+
+            # Jangan mengembalikan gambar diagnosis.
+            # Design Agent tetap menerima None jika gambar
+            # produksi dengan foto referensi gagal.
+
+            return None
 
     except Exception as exc:
         print(
@@ -523,7 +612,6 @@ def generate_cloudflare_image(
         )
 
         return None
-
 
 # =========================================================
 # GEMINI TEXT GENERATION
