@@ -3,6 +3,7 @@ import json
 import asyncio
 from urllib.parse import urlencode
 from uuid import UUID
+import httpx
 
 from app.integrations.telegram_handler import process_callback, telegram_polling
 from app.integrations.threads_oauth import (
@@ -71,8 +72,6 @@ from app.services.social_account_service import (
     get_social_account_by_id,
     disconnect_social_account,
 )
-
-from playwright.sync_api import sync_playwright
 
 load_dotenv()
 
@@ -2128,6 +2127,68 @@ def social_account_detail(account_id: str):
 
 @app.get("/browserless-test")
 def browserless_test():
+    token = os.getenv("BROWSERLESS_TOKEN")
+
+    if not token:
+        raise HTTPException(
+            status_code=500,
+            detail="BROWSERLESS_TOKEN belum dikonfigurasi."
+        )
+
+    endpoint = (
+        "https://production-sfo.browserless.io/content"
+    )
+
+    try:
+        response = httpx.post(
+            endpoint,
+            params={"token": token},
+            json={
+                "url": "https://example.com/"
+            },
+            headers={
+                "Cache-Control": "no-cache",
+                "Content-Type": "application/json"
+            },
+            timeout=60.0
+        )
+
+        response.raise_for_status()
+
+        html_content = response.text
+
+        return {
+            "success": True,
+            "message": "Browserless Content API berhasil.",
+            "html_length": len(html_content),
+            "contains_example_domain": (
+                "Example Domain" in html_content
+            )
+        }
+
+    except httpx.HTTPStatusError as exc:
+        print(
+            "BROWSERLESS HTTP ERROR:",
+            exc.response.status_code,
+            exc.response.text[:1000]
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Browserless HTTP error: {exc.response.status_code}"
+        )
+
+    except Exception as exc:
+        print(
+            "BROWSERLESS ERROR:",
+            type(exc).__name__,
+            str(exc)[:1000]
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail="Browserless Content API gagal."
+        )
     token = os.getenv("BROWSERLESS_TOKEN")
 
     if not token:
