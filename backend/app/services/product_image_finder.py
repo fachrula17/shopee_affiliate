@@ -381,6 +381,40 @@ def _extract_product_images_from_url(
                 return []
 
             body = response.text[:500_000]
+
+            # Diagnostik struktur data gambar Shopee
+            for keyword in (
+                "susercontent",
+                "image_id",
+                "imageId",
+                "imageUrl",
+                "image_url",
+                "item_images",
+                "itemid",
+                "item_id",
+                "image_list",
+            ):
+                print(
+                    f"SHOPEE DEBUG {keyword}:",
+                    body.lower().count(keyword.lower()),
+                )
+
+            # Tampilkan beberapa URL CDN yang ditemukan di HTML.
+            cdn_pattern = re.compile(
+                r'https?://[^"\'\s<>]*susercontent\.com[^"\'\s<>]*'
+                r'|//[^"\'\s<>]*susercontent\.com[^"\'\s<>]*',
+                re.IGNORECASE,
+            )
+
+            cdn_matches = cdn_pattern.findall(body)
+
+            print("SHOPEE CDN URL COUNT:", len(cdn_matches))
+
+            for index, value in enumerate(cdn_matches[:10], start=1):
+                print(
+                    f"SHOPEE CDN SAMPLE {index}:",
+                    value[:300],
+                )
             print("Shopee HTTP status:", response.status_code)
             print("Shopee final URL:", final_url)
             print("Shopee content type:", content_type)
