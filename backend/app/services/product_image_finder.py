@@ -1,5 +1,6 @@
 
 import html
+import json
 import os
 import re
 from html.parser import HTMLParser
@@ -9,7 +10,14 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from PIL import Image
 
+
 GOOGLE_CSE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
 
 _BLOCKED_STOCK_DOMAINS = (
     "shutterstock.com",
@@ -27,45 +35,184 @@ _PROMO_NOISE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/126.0.0.0 Safari/537.36"
-)
+
+def _allowed_hosts() -> tuple[str, ...]:
+    """
+    Domain gambar yang diizinkan.
+
+    Tambahkan domain CDN resmi penjual melalui:
+    IMAGE_ALLOWED_HOSTS=cdn.toko.com,gambar.toko.com
+    """
+    defaults = (
+        "susercontent.com",
+        "shopee.co.id",
+        "shopee.com",
+    )
+
+    extra = tuple(
+        item.strip().lower().lstrip(".")
+        for item in os.getenv(
+            "IMAGE_ALLOWED_HOSTS", ""
+        ).split(",")
+        if item.strip()
+    )
+
+    return defaults + extra
 
 
-class _MetaImageParser(HTMLParser):
-    """Membaca metadata gambar dari HTML tanpa bergantung urutan atribut."""
+def _host_is_allowed(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+
+    hostname = hostname.lower().rstrip(".")
+
+    return any(
+        hostname == domain or hostname.endswith("." + domain)
+        for domain in _allowed_hosts()
+    )
+
+
+def _valid_image_url(url: str | None) -> bool:
+    if not url:
+        return False
+
+    try:
+        parsed = urlparse(str(url))
+
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and _host_is_allowed(parsed.hostname)
+            and "favicon" not in parsed.path.lower()
+            and not parsed.path.lower().endswith(".svg")
+        )
+    except Exception:
+        return False
+
+
+class _ProductImageParser(HTMLParser):
+    """Mengambil metadata dan referensi gambar dari HTML publik."""
 
     def __init__(self):
         super().__init__()
-        self.image_url = None
+        self.images = []
+        self.jsonld_content = None
+        self._inside_jsonld = False
+        self._jsonld_parts = []
 
-    def handle_starttag(self, tag, attrs):
-        if tag.lower() != "meta":
+    def _add(self, value):
+        if not value:
             return
 
-        attrs = dict(attrs)
+        value = html.unescape(str(value).strip())
 
-        property_name = (
-            attrs.get("property") or attrs.get("name") or ""
-        ).lower()
-
-        if property_name not in (
-            "og:image",
-            "og:image:secure_url",
-            "twitter:image",
+        if (
+            not value
+            or value.startswith(("data:", "blob:", "javascript:"))
         ):
             return
 
-        content = attrs.get("content")
+        if value not in self.images:
+            self.images.append(value)
 
-        if content and not self.image_url:
-            self.image_url = html.unescape(content.strip())
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        tag = tag.lower()
+
+        if tag == "meta":
+            key = (
+                attrs.get("property")
+                or attrs.get("name")
+                or ""
+            ).lower()
+
+            if key in (
+                "og:image",
+                "og:image:secure_url",
+                "twitter:image",
+                "twitter:image:src",
+            ):
+                self._add(attrs.get("content"))
+
+        elif tag == "img":
+            # Prioritaskan gambar aktual, bukan placeholder.
+            for key in (
+                "data-original",
+                "data-src",
+                "data-lazy-src",
+                "src",
+            ):
+                self._add(attrs.get(key))
+
+            srcset = attrs.get("srcset") or attrs.get("data-srcset")
+
+            if srcset:
+                for item in srcset.split(","):
+                    candidate = item.strip().split(" ")[0]
+                    self._add(candidate)
+
+        elif tag == "source":
+            srcset = attrs.get("srcset")
+
+            if srcset:
+                for item in srcset.split(","):
+                    candidate = item.strip().split(" ")[0]
+                    self._add(candidate)
+
+        elif tag == "script":
+            script_type = (
+                attrs.get("type") or ""
+            ).lower()
+
+            if script_type == "application/ld+json":
+                self._inside_jsonld = True
+                self._jsonld_parts = []
+
+    def handle_data(self, data):
+        if self._inside_jsonld:
+            self._jsonld_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._inside_jsonld:
+            self._inside_jsonld = False
+
+            content = "".join(self._jsonld_parts)
+
+            if content.strip():
+                self.jsonld_content = content
+
+
+def _extract_jsonld_images(value, results):
+    """Mengambil URL gambar dari struktur JSON-LD."""
+
+    if isinstance(value, dict):
+        image = value.get("image")
+
+        if isinstance(image, str):
+            results.append(image)
+
+        elif isinstance(image, list):
+            results.extend(
+                item for item in image
+                if isinstance(item, str)
+            )
+
+        elif isinstance(image, dict):
+            url = image.get("url") or image.get("contentUrl")
+
+            if isinstance(url, str):
+                results.append(url)
+
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                _extract_jsonld_images(child, results)
+
+    elif isinstance(value, list):
+        for child in value:
+            _extract_jsonld_images(child, results)
 
 
 def is_google_cse_configured() -> bool:
-    """Memeriksa apakah konfigurasi Google CSE tersedia."""
     return bool(
         (os.getenv("GOOGLE_CSE_API_KEY") or "").strip()
         and (os.getenv("GOOGLE_CSE_CX") or "").strip()
@@ -106,21 +253,33 @@ def build_image_search_query(
     return core.strip()
 
 
-def _extract_og_image_from_url(
+def _extract_product_images_from_url(
     page_url: str | None,
-) -> str | None:
+) -> list[str]:
     """
-    Mengambil gambar dari metadata halaman publik.
-    Tidak melakukan bypass CAPTCHA, login, atau anti-bot.
+    Mengambil kandidat gambar dari halaman produk publik.
+
+    Sumber:
+    - og:image
+    - twitter:image
+    - JSON-LD
+    - img src / data-src / data-original
+    - srcset
+
+    Tidak melewati login, CAPTCHA, atau anti-bot.
     """
 
     if not page_url:
-        return None
+        return []
 
     parsed = urlparse(str(page_url))
 
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return None
+    if (
+        parsed.scheme != "https"
+        or not _host_is_allowed(parsed.hostname)
+    ):
+        print("Domain halaman produk tidak diizinkan.")
+        return []
 
     headers = {
         "User-Agent": USER_AGENT,
@@ -140,52 +299,94 @@ def _extract_og_image_from_url(
 
             if response.status_code >= 400:
                 print(
-                    "Halaman produk tidak dapat dibaca:",
+                    "Halaman produk gagal dibaca:",
                     response.status_code,
                 )
-                return None
+                return []
+
+            final_url = str(response.url)
+            final_host = urlparse(final_url).hostname
+
+            if not _host_is_allowed(final_host):
+                print("Redirect halaman ke domain tidak diizinkan.")
+                return []
 
             content_type = (
                 response.headers.get("content-type") or ""
             ).lower()
 
             if "html" not in content_type:
-                return None
+                return []
 
-            body = response.text[:250_000]
-            final_url = str(response.url)
-
-            final_parsed = urlparse(final_url)
-
-            if final_parsed.scheme not in ("http", "https"):
-                return None
+            body = response.text[:500_000]
 
     except Exception as exc:
-        print("Gagal membaca halaman produk:", str(exc)[:200])
-        return None
+        print(
+            "Gagal membaca halaman produk:",
+            str(exc)[:200],
+        )
+        return []
 
-    parser = _MetaImageParser()
+    parser = _ProductImageParser()
 
     try:
         parser.feed(body)
-    except Exception:
-        return None
+    except Exception as exc:
+        print("Gagal parsing HTML:", str(exc)[:150])
+        return []
 
-    if not parser.image_url:
-        print("Metadata og:image tidak ditemukan.")
-        return None
+    candidates = []
 
-    image_url = urljoin(final_url, parser.image_url)
-    image_parsed = urlparse(image_url)
+    # Metadata dan referensi gambar HTML.
+    for raw_url in parser.images:
+        image_url = urljoin(final_url, raw_url)
 
-    if (
-        image_parsed.scheme not in ("http", "https")
-        or not image_parsed.hostname
-        or "favicon" in image_url.lower()
-    ):
-        return None
+        if _valid_image_url(image_url):
+            if image_url not in candidates:
+                candidates.append(image_url)
 
-    return image_url
+    # JSON-LD.
+    if parser.jsonld_content:
+        try:
+            jsonld = json.loads(parser.jsonld_content)
+            jsonld_images = []
+
+            _extract_jsonld_images(
+                jsonld,
+                jsonld_images,
+            )
+
+            for raw_url in jsonld_images:
+                image_url = urljoin(final_url, raw_url)
+
+                if (
+                    _valid_image_url(image_url)
+                    and image_url not in candidates
+                ):
+                    candidates.append(image_url)
+
+        except Exception:
+            print("JSON-LD tidak dapat diproses.")
+
+    print(
+        "Jumlah kandidat gambar dari halaman:",
+        len(candidates),
+    )
+
+    return candidates[:30]
+
+
+def _extract_og_image_from_url(
+    page_url: str | None,
+) -> str | None:
+    """
+    Kompatibilitas dengan pemanggil lama.
+    Mengembalikan kandidat gambar pertama.
+    """
+
+    candidates = _extract_product_images_from_url(page_url)
+
+    return candidates[0] if candidates else None
 
 
 def search_google_cse_images(
@@ -193,9 +394,8 @@ def search_google_cse_images(
     num: int = 5,
 ) -> list[str]:
     """
-    Google CSE bersifat opsional.
-    Tidak dijalankan secara default karena project saat ini
-    mendapat PERMISSION_DENIED.
+    Google CSE opsional.
+    Tidak aktif secara default.
     """
 
     enabled = (
@@ -206,8 +406,13 @@ def search_google_cse_images(
     if not enabled:
         return []
 
-    api_key = (os.getenv("GOOGLE_CSE_API_KEY") or "").strip()
-    cx = (os.getenv("GOOGLE_CSE_CX") or "").strip()
+    api_key = (
+        os.getenv("GOOGLE_CSE_API_KEY") or ""
+    ).strip()
+
+    cx = (
+        os.getenv("GOOGLE_CSE_CX") or ""
+    ).strip()
 
     if not api_key or not cx or not query.strip():
         return []
@@ -234,37 +439,36 @@ def search_google_cse_images(
                 print(
                     "Google CSE gagal:",
                     response.status_code,
-                    response.text[:500],
                 )
                 return []
 
             payload = response.json()
 
     except Exception as exc:
-        print("Google CSE request gagal:", str(exc)[:200])
+        print(
+            "Google CSE request gagal:",
+            str(exc)[:200],
+        )
         return []
 
     results = []
 
     for item in payload.get("items") or []:
         link = str(item.get("link") or "").strip()
-        parsed = urlparse(link)
 
-        if parsed.scheme not in ("http", "https"):
+        if not _valid_image_url(link):
             continue
 
-        domain = (parsed.hostname or "").lower()
+        domain = (urlparse(link).hostname or "").lower()
 
         if any(
-            blocked in domain
+            domain == blocked or domain.endswith("." + blocked)
             for blocked in _BLOCKED_STOCK_DOMAINS
         ):
             continue
 
-        if ".svg" in link.lower():
-            continue
-
-        results.append(link)
+        if link not in results:
+            results.append(link)
 
     return results
 
@@ -273,19 +477,14 @@ def download_and_validate_image(
     image_url: str | None,
     max_side: int = 1280,
 ) -> bytes | None:
-    """Mengunduh dan memvalidasi gambar sebelum dipakai renderer."""
+    """Mengunduh dan memvalidasi gambar sebelum digunakan renderer."""
 
-    if not image_url:
-        return None
-
-    parsed = urlparse(str(image_url))
-
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if not _valid_image_url(image_url):
         return None
 
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept": "image/avif,image/webp,image/apng,image/*",
     }
 
     try:
@@ -300,6 +499,12 @@ def download_and_validate_image(
             ) as response:
 
                 if response.status_code >= 400:
+                    return None
+
+                final_host = urlparse(str(response.url)).hostname
+
+                if not _host_is_allowed(final_host):
+                    print("Redirect gambar ke domain tidak diizinkan.")
                     return None
 
                 content_type = (
@@ -323,6 +528,7 @@ def download_and_validate_image(
                     total_size += len(chunk)
 
                     if total_size > max_bytes:
+                        print("Ukuran gambar melebihi batas.")
                         return None
 
                     chunks.append(chunk)
@@ -346,16 +552,20 @@ def download_and_validate_image(
 
             if img.mode in ("RGBA", "LA", "P"):
                 rgba = img.convert("RGBA")
+
                 background = Image.new(
                     "RGB",
                     rgba.size,
                     (255, 255, 255),
                 )
+
                 background.paste(
                     rgba,
                     mask=rgba.getchannel("A"),
                 )
+
                 rgb = background
+
             else:
                 rgb = img.convert("RGB")
 
@@ -366,12 +576,20 @@ def download_and_validate_image(
                 )
 
             output = BytesIO()
-            rgb.save(output, format="JPEG", quality=90)
+
+            rgb.save(
+                output,
+                format="JPEG",
+                quality=90,
+            )
 
             return output.getvalue()
 
     except Exception as exc:
-        print("Validasi gambar gagal:", str(exc)[:200])
+        print(
+            "Validasi gambar gagal:",
+            str(exc)[:200],
+        )
         return None
 
 
@@ -385,9 +603,11 @@ def resolve_product_image_reference(
 ) -> dict:
     """
     Urutan pencarian:
-    1. Gambar existing di database.
-    2. og:image halaman produk.
-    3. Google CSE jika secara eksplisit diaktifkan.
+    1. Gambar existing di Supabase.
+    2. Metadata dan referensi gambar HTML Shopee.
+    3. JSON-LD halaman produk.
+    4. Google CSE jika secara eksplisit diaktifkan.
+    5. Upload manual / katalog resmi sebagai fallback pengguna.
 
     Format hasil tetap kompatibel dengan Design Agent.
     """
@@ -397,15 +617,15 @@ def resolve_product_image_reference(
         category=category,
     )
 
-    candidates: list[tuple[str, str]] = []
-
-    # Prioritas pertama: gambar yang sudah ada.
+    # Prioritas 1: gambar existing.
     if existing_image_url:
         existing_bytes = download_and_validate_image(
             existing_image_url
         )
 
         if existing_bytes:
+            print("Gambar produk ditemukan: existing")
+
             return {
                 "image_url": existing_image_url,
                 "image_bytes": existing_bytes,
@@ -415,35 +635,56 @@ def resolve_product_image_reference(
 
         print(
             "Gambar existing tidak valid. "
-            "Melanjutkan pencarian gambar."
+            "Melanjutkan pencarian."
         )
 
-    # Prioritas kedua: metadata gambar halaman produk.
-    og_url = _extract_og_image_from_url(affiliate_url)
+    candidates: list[tuple[str, str]] = []
 
-    if og_url:
-        candidates.append((og_url, "affiliate_og"))
+    # Prioritas 2 dan 3: metadata, HTML, JSON-LD.
+    for image_url in _extract_product_images_from_url(
+        affiliate_url
+    ):
+        candidates.append(
+            (image_url, "affiliate_html")
+        )
 
-    # Prioritas ketiga: Google CSE opsional.
-    for image_url in search_google_cse_images(query, num=5):
-        candidates.append((image_url, "google_cse"))
+    # Prioritas 4: Google CSE opsional.
+    for image_url in search_google_cse_images(
+        query,
+        num=5,
+    ):
+        candidates.append(
+            (image_url, "google_cse")
+        )
 
     # Validasi setiap kandidat.
+    seen = set()
+
     for candidate_url, source in candidates:
-        image_bytes = download_and_validate_image(candidate_url)
+        if candidate_url in seen:
+            continue
+
+        seen.add(candidate_url)
+
+        image_bytes = download_and_validate_image(
+            candidate_url
+        )
 
         if not image_bytes:
             print(
-                f"Kandidat gambar tidak valid: {source}"
+                "Kandidat gambar tidak valid:",
+                source,
             )
             continue
 
+        # Simpan gambar valid ke Supabase.
         if client is not None and product_id:
             try:
                 client.table("products").update(
                     {"image_url": candidate_url}
                 ).eq(
-                    "id", str(product_id)
+                    "id",
+                    str(product_id),
                 ).execute()
 
             except Exception as exc:
@@ -453,7 +694,8 @@ def resolve_product_image_reference(
                 )
 
         print(
-            f"Gambar produk ditemukan: {source}"
+            "Gambar produk ditemukan:",
+            source,
         )
 
         return {
@@ -464,7 +706,8 @@ def resolve_product_image_reference(
         }
 
     print(
-        f"Gambar produk belum ditemukan: {product_name}"
+        "Gambar produk belum ditemukan:",
+        product_name,
     )
 
     return {
