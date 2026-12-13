@@ -185,7 +185,15 @@ class AffiliateCatalogTests(unittest.TestCase):
         with (
             patch("app.services.affiliate_catalog_service.db", return_value=fake_db),
             patch(
-                "app.services.product_image_finder._extract_product_images_from_url",
+                "app.services.product_image_finder._quick_http_shopee_meta",
+                return_value=(None, []),
+            ),
+            patch(
+                "app.services.product_image_finder.search_google_cse_images",
+                return_value=[],
+            ),
+            patch(
+                "app.services.product_image_finder.search_bing_images",
                 return_value=[resolved_img],
             ),
             patch(
@@ -237,7 +245,15 @@ class AffiliateCatalogTests(unittest.TestCase):
         with (
             patch("app.services.database.db", return_value=fake_db),
             patch(
-                "app.services.product_image_finder._extract_product_images_from_url",
+                "app.services.product_image_finder._quick_http_shopee_meta",
+                return_value=(None, []),
+            ),
+            patch(
+                "app.services.product_image_finder.search_google_cse_images",
+                return_value=[],
+            ),
+            patch(
+                "app.services.product_image_finder.search_bing_images",
                 return_value=[resolved_img],
             ),
             patch(

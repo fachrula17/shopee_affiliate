@@ -520,6 +520,103 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
         self.assertEqual(out, '{"ok": true}')
         self.assertIsInstance(captured["contents"], list)
         self.assertEqual(len(captured["contents"]), 2)
+
+    def test_bing_images_fallback_when_google_cse_returns_403(self):
+        product_image_finder._GOOGLE_CSE_DISABLED_UNTIL = 0.0
+        sample_buf = BytesIO()
+        Image.new("RGB", (600, 600), (80, 140, 200)).save(sample_buf, format="JPEG")
+        valid_jpeg_bytes = sample_buf.getvalue()
+
+        bing_html = (
+            '<a m="{&quot;murl&quot;:&quot;https://www.shutterstock.com/skip.jpg&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;https://down-id.img.susercontent.com/file/id-tumbler-900ml&quot;}"></a>'
+        )
+
+        class _Resp:
+            def __init__(self, status_code=200, text="", content=b"", headers=None, host="down-id.img.susercontent.com"):
+                self.status_code = status_code
+                self.text = text
+                self.content = content
+                self.headers = headers or {}
+                self.url = SimpleNamespace(host=host)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_bytes(self):
+                if self.content:
+                    yield self.content
+
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, **_kwargs):
+                if "googleapis.com/customsearch" in url:
+                    return _Resp(status_code=403, text="PERMISSION_DENIED")
+                if "bing.com/images/async" in url:
+                    return _Resp(status_code=200, text=bing_html)
+                return _Resp(status_code=404, host="s.shopee.co.id")
+
+            def stream(self, _method, url, **_kwargs):
+                if "susercontent.com" in url:
+                    return _Resp(
+                        status_code=200,
+                        content=valid_jpeg_bytes,
+                        headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
+                    )
+                return _Resp(status_code=404, host="example.com")
+
+        prod_id = str(uuid4())
+        store = {
+            "products": [
+                {
+                    "id": prod_id,
+                    "name": "Tumbler Custom Grafir Laser 900ML",
+                    "affiliate_url": "https://s.shopee.co.id/3VmXaAUyrM",
+                    "image_url": None,
+                }
+            ]
+        }
+        fake_db = _FakeDB(store)
+
+        with patch.dict(
+            os.environ,
+            {
+                "GOOGLE_CSE_API_KEY": "cse-key",
+                "GOOGLE_CSE_CX": "cse-cx",
+                "ENABLE_GOOGLE_CSE": "true",
+                "BROWSERLESS_TOKEN": "",
+            },
+        ), patch("app.services.product_image_finder.httpx.Client", _Client):
+            ref = product_image_finder.resolve_product_image_reference(
+                client=fake_db,
+                product_id=prod_id,
+                product_name="Tumbler Custom Grafir Laser 900ML",
+                affiliate_url="https://s.shopee.co.id/3VmXaAUyrM",
+                shop_name="Tumbler Kreatif",
+            )
+
+        self.assertEqual(ref["source"], "bing_images")
+        self.assertEqual(
+            ref["image_url"],
+            "https://down-id.img.susercontent.com/file/id-tumbler-900ml",
+        )
+        self.assertEqual(
+            store["products"][0]["image_url"],
+            "https://down-id.img.susercontent.com/file/id-tumbler-900ml",
+        )
+        product_image_finder._GOOGLE_CSE_DISABLED_UNTIL = 0.0
         with patch.dict(os.environ, {"ENABLE_GEMINI_IMAGE_GEN": "false"}):
             self.assertIsNone(gemini_service.generate_image("studio backdrop"))
 
@@ -750,6 +847,103 @@ class TestCreativeDesignAgentAndRenderer(unittest.TestCase):
         self.assertEqual(out, '{"ok": true}')
         self.assertIsInstance(captured["contents"], list)
         self.assertEqual(len(captured["contents"]), 2)
+
+    def test_bing_images_fallback_when_google_cse_returns_403(self):
+        product_image_finder._GOOGLE_CSE_DISABLED_UNTIL = 0.0
+        sample_buf = BytesIO()
+        Image.new("RGB", (600, 600), (80, 140, 200)).save(sample_buf, format="JPEG")
+        valid_jpeg_bytes = sample_buf.getvalue()
+
+        bing_html = (
+            '<a m="{&quot;murl&quot;:&quot;https://www.shutterstock.com/skip.jpg&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;https://down-id.img.susercontent.com/file/id-tumbler-900ml&quot;}"></a>'
+        )
+
+        class _Resp:
+            def __init__(self, status_code=200, text="", content=b"", headers=None, host="down-id.img.susercontent.com"):
+                self.status_code = status_code
+                self.text = text
+                self.content = content
+                self.headers = headers or {}
+                self.url = SimpleNamespace(host=host)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_bytes(self):
+                if self.content:
+                    yield self.content
+
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, **_kwargs):
+                if "googleapis.com/customsearch" in url:
+                    return _Resp(status_code=403, text="PERMISSION_DENIED")
+                if "bing.com/images/async" in url:
+                    return _Resp(status_code=200, text=bing_html)
+                return _Resp(status_code=404, host="s.shopee.co.id")
+
+            def stream(self, _method, url, **_kwargs):
+                if "susercontent.com" in url:
+                    return _Resp(
+                        status_code=200,
+                        content=valid_jpeg_bytes,
+                        headers={"content-type": "image/jpeg"},
+                        host="down-id.img.susercontent.com",
+                    )
+                return _Resp(status_code=404, host="example.com")
+
+        prod_id = str(uuid4())
+        store = {
+            "products": [
+                {
+                    "id": prod_id,
+                    "name": "Tumbler Custom Grafir Laser 900ML",
+                    "affiliate_url": "https://s.shopee.co.id/3VmXaAUyrM",
+                    "image_url": None,
+                }
+            ]
+        }
+        fake_db = _FakeDB(store)
+
+        with patch.dict(
+            os.environ,
+            {
+                "GOOGLE_CSE_API_KEY": "cse-key",
+                "GOOGLE_CSE_CX": "cse-cx",
+                "ENABLE_GOOGLE_CSE": "true",
+                "BROWSERLESS_TOKEN": "",
+            },
+        ), patch("app.services.product_image_finder.httpx.Client", _Client):
+            ref = product_image_finder.resolve_product_image_reference(
+                client=fake_db,
+                product_id=prod_id,
+                product_name="Tumbler Custom Grafir Laser 900ML",
+                affiliate_url="https://s.shopee.co.id/3VmXaAUyrM",
+                shop_name="Tumbler Kreatif",
+            )
+
+        self.assertEqual(ref["source"], "bing_images")
+        self.assertEqual(
+            ref["image_url"],
+            "https://down-id.img.susercontent.com/file/id-tumbler-900ml",
+        )
+        self.assertEqual(
+            store["products"][0]["image_url"],
+            "https://down-id.img.susercontent.com/file/id-tumbler-900ml",
+        )
+        product_image_finder._GOOGLE_CSE_DISABLED_UNTIL = 0.0
 
 
 if __name__ == "__main__":

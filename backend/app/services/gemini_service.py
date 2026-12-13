@@ -10,7 +10,7 @@ from google.genai import types
 
 load_dotenv()
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
 _IMAGE_GEN_QUOTA_DISABLED_UNTIL = 0.0
 

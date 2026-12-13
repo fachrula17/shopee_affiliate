@@ -3,6 +3,7 @@ import html
 import json
 import os
 import re
+import time
 from html.parser import HTMLParser
 from io import BytesIO
 from urllib.parse import urljoin, urlparse
@@ -17,6 +18,8 @@ from app.services.browserless_service import (
 )
 
 GOOGLE_CSE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
+BING_IMAGE_ASYNC_ENDPOINT = "https://www.bing.com/images/async"
+_GOOGLE_CSE_DISABLED_UNTIL = 0.0
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -342,7 +345,7 @@ def build_image_search_query(
 
 def _quick_http_shopee_meta(page_url: str) -> tuple[str | None, list[str]]:
     """
-    Mencoba HTTP GET standar secara cepat (timeout 6s) untuk me-resolve shortlink s.shopee.co.id
+    Mencoba HTTP GET standar secara cepat (timeout 4.5s) untuk me-resolve shortlink s.shopee.co.id
     dan mengambil metadata og:image / JSON-LD / CDN tanpa menunggu Browserless bila langsung tersedia.
     """
     headers = {
@@ -351,7 +354,7 @@ def _quick_http_shopee_meta(page_url: str) -> tuple[str | None, list[str]]:
         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     try:
-        with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+        with httpx.Client(timeout=4.5, follow_redirects=True) as client:
             resp = client.get(str(page_url), headers=headers)
             final_url = str(resp.url)
             if resp.status_code >= 400:
@@ -380,29 +383,8 @@ def _quick_http_shopee_meta(page_url: str) -> tuple[str | None, list[str]]:
     return final_url, found
 
 
-def _extract_product_images_from_url(
-    page_url: str | None,
-) -> list[str]:
-    """
-    Mengambil kandidat gambar dari link produk Shopee:
-    1. Cek cepat HTTP GET standar (resolve redirect + og:image/CDN).
-    2. Jika belum ditemukan dan BROWSERLESS_TOKEN tersedia, gunakan Browserless /content API.
-    Tidak melewati login, CAPTCHA, atau anti-bot.
-    """
-    if not page_url:
-        return []
-
-    parsed = urlparse(str(page_url))
-    if parsed.scheme != "https" or not _host_is_allowed(parsed.hostname):
-        print("Domain halaman produk tidak diizinkan.")
-        return []
-
-    resolved_url, quick_candidates = _quick_http_shopee_meta(str(page_url))
-    if quick_candidates:
-        return quick_candidates[:30]
-
-    target_url = resolved_url if resolved_url and _host_is_allowed(urlparse(resolved_url).hostname) else str(page_url)
-
+def _extract_product_images_via_browserless(target_url: str) -> list[str]:
+    """Mengambil HTML ter-render via Browserless /content API dengan batas waktu ringkas."""
     token = get_browserless_token()
     if not token:
         print("BROWSERLESS_TOKEN belum dikonfigurasi.")
@@ -422,15 +404,15 @@ def _extract_product_images_from_url(
                 "url": target_url,
                 "gotoOptions": {
                     "waitUntil": "domcontentloaded",
-                    "timeout": 20000,
+                    "timeout": 15000,
                 },
                 "waitForSelector": {
                     "selector": 'img[src*="susercontent.com/file/"]',
-                    "timeout": 5000,
+                    "timeout": 3000,
                 },
                 "bestAttempt": True,
             },
-            timeout=32.0,
+            timeout=20.0,
         )
 
         if response.status_code >= 400:
@@ -477,12 +459,14 @@ def _extract_product_images_from_url(
         )
         return []
 
-    # Parse HTML hasil render.
+    return _parse_html_image_candidates(body, final_url)
+
+
+def _parse_html_image_candidates(body: str, final_url: str) -> list[str]:
     parser = _ProductImageParser()
 
     try:
         parser.feed(body)
-
     except Exception as exc:
         print(
             "Gagal parsing HTML Browserless:",
@@ -492,84 +476,81 @@ def _extract_product_images_from_url(
 
     candidates = []
 
-    # 1. URL gambar yang tertanam dalam HTML/JavaScript.
     for image_url in _extract_embedded_image_urls(body):
         if _valid_image_url(image_url):
             if image_url not in candidates:
                 candidates.append(image_url)
 
-    # 2. Metadata dan atribut gambar HTML.
     for raw_url in parser.images:
         image_url = urljoin(final_url, raw_url)
-
         if _valid_image_url(image_url):
             if image_url not in candidates:
                 candidates.append(image_url)
 
-    # 3. JSON-LD.
     if parser.jsonld_content:
         try:
             jsonld = json.loads(parser.jsonld_content)
             jsonld_images = []
-
-            _extract_jsonld_images(
-                jsonld,
-                jsonld_images,
-            )
-
+            _extract_jsonld_images(jsonld, jsonld_images)
             for raw_url in jsonld_images:
                 image_url = urljoin(final_url, raw_url)
-
                 if (
                     _looks_like_shopee_image_url(image_url)
                     and _valid_image_url(image_url)
                     and image_url not in candidates
                 ):
                     candidates.append(image_url)
-
         except Exception as exc:
             print(
                 "JSON-LD tidak dapat diproses:",
                 str(exc)[:150],
             )
 
-    # 4. Prioritaskan gambar asli Shopee.
-    # URL @resize_ diletakkan setelah URL asli.
     def image_priority(image_url: str):
         path = urlparse(image_url).path.lower()
-
-        is_shopee = _looks_like_shopee_image_url(
-            image_url
-        )
-
+        is_shopee = _looks_like_shopee_image_url(image_url)
         is_resized = "@resize_" in path
-
         if is_shopee and not is_resized:
             return 0
-
         if is_shopee and is_resized:
             return 1
-
         return 2
 
     candidates.sort(key=image_priority)
 
-    # 5. Diagnostik hasil ekstraksi.
-    for index, candidate in enumerate(
-        candidates,
-        start=1,
-    ):
-        print(
-            f"IMAGE CANDIDATE {index}:",
-            candidate[:300],
-        )
+    for index, candidate in enumerate(candidates, start=1):
+        print(f"IMAGE CANDIDATE {index}:", candidate[:300])
 
-    print(
-        "Jumlah kandidat gambar dari Browserless:",
-        len(candidates),
-    )
-
+    print("Jumlah kandidat gambar dari HTML:", len(candidates))
     return candidates[:30]
+
+
+def _extract_product_images_from_url(
+    page_url: str | None,
+) -> list[str]:
+    """
+    Mengambil kandidat gambar dari link produk Shopee:
+    1. Cek cepat HTTP GET standar (resolve redirect + og:image/CDN).
+    2. Jika belum ditemukan dan BROWSERLESS_TOKEN tersedia, gunakan Browserless /content API.
+    """
+    if not page_url:
+        return []
+
+    parsed = urlparse(str(page_url))
+    if parsed.scheme != "https" or not _host_is_allowed(parsed.hostname):
+        print("Domain halaman produk tidak diizinkan.")
+        return []
+
+    resolved_url, quick_candidates = _quick_http_shopee_meta(str(page_url))
+    if quick_candidates:
+        return quick_candidates[:30]
+
+    target_url = (
+        resolved_url
+        if resolved_url and _host_is_allowed(urlparse(resolved_url).hostname)
+        else str(page_url)
+    )
+    return _extract_product_images_via_browserless(target_url)
 
 
 def _extract_og_image_from_url(
@@ -594,9 +575,15 @@ def search_google_cse_images(
     Mencari gambar produk lewat Google Custom Search JSON API.
     Otomatis aktif bila GOOGLE_CSE_API_KEY & GOOGLE_CSE_CX terisi,
     kecuali ENABLE_GOOGLE_CSE=false secara eksplisit.
+    Memiliki cooldown otomatis jika API mengembalikan 403/429 agar tidak memperlambat alur.
     """
+    global _GOOGLE_CSE_DISABLED_UNTIL
+
     explicit_flag = os.getenv("ENABLE_GOOGLE_CSE", "").strip().lower()
     if explicit_flag in ("false", "0", "no"):
+        return []
+
+    if time.time() < _GOOGLE_CSE_DISABLED_UNTIL:
         return []
 
     api_key = (os.getenv("GOOGLE_CSE_API_KEY") or "").strip()
@@ -627,8 +614,12 @@ def search_google_cse_images(
             "hl": "id",
         }
         try:
-            with httpx.Client(timeout=12.0) as client:
+            with httpx.Client(timeout=8.0) as client:
                 response = client.get(GOOGLE_CSE_ENDPOINT, params=params)
+                if response.status_code in (403, 429):
+                    _GOOGLE_CSE_DISABLED_UNTIL = time.time() + 300
+                    print("Google CSE gagal:", response.status_code)
+                    break
                 if response.status_code != 200:
                     print("Google CSE gagal:", response.status_code)
                     break
@@ -675,6 +666,80 @@ def search_google_cse_images(
 
     candidates.sort(key=_score, reverse=True)
     return [str(item["link"]).strip() for item in candidates]
+
+
+def search_bing_images(
+    query: str,
+    num: int = 8,
+    shop_name: str | None = None,
+) -> list[str]:
+    """
+    Mencari URL foto produk publik (memprioritaskan CDN Shopee susercontent.com) melalui Bing Images
+    tanpa membutuhkan API key tambahan atau bypass anti-bot.
+    """
+    if not query or not query.strip():
+        return []
+
+    queries: list[str] = []
+    if shop_name and shop_name.strip():
+        queries.append(f"{query.strip()} {shop_name.strip()} shopee")
+    queries.append(f"{query.strip()} shopee")
+    queries.append(query.strip())
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    for q in queries:
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+                resp = client.get(
+                    BING_IMAGE_ASYNC_ENDPOINT,
+                    params={"q": q, "async": "content", "first": "1"},
+                    headers=headers,
+                )
+                if resp.status_code >= 400:
+                    continue
+                body = resp.text
+        except Exception as exc:
+            print("Bing image search gagal:", str(exc)[:180])
+            continue
+
+        raw_matches = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', body)
+        raw_matches.extend(re.findall(r'"murl":"(https?://[^"]+)"', body))
+
+        for raw in raw_matches:
+            link = html.unescape(raw).strip()
+            if not _valid_image_url(link, restrict_hosts=False) or link in seen:
+                continue
+            domain = (urlparse(link).hostname or "").lower()
+            if any(
+                domain == blocked or domain.endswith("." + blocked)
+                for blocked in _BLOCKED_STOCK_DOMAINS
+            ):
+                continue
+            seen.add(link)
+            collected.append(link)
+            if len(collected) >= max(num * 2, 12):
+                break
+
+        if collected:
+            break
+
+    def _bing_score(url: str) -> int:
+        host = (urlparse(url).hostname or "").lower()
+        if "susercontent" in host or "shopee" in host:
+            return 0
+        if any(cdn in host for cdn in ("tokopedia", "lazada", "blibli", "shopify")):
+            return 1
+        return 2
+
+    collected.sort(key=_bing_score)
+    return collected[:num]
 
 
 def download_and_validate_image(
@@ -867,56 +932,81 @@ def resolve_product_image_reference(
             "Melanjutkan pencarian."
         )
 
-    candidates: list[tuple[str, str]] = []
+    def _try_candidates(candidate_list: list[tuple[str, str]]) -> dict | None:
+        seen_local: set[str] = set()
+        for candidate_url, source in candidate_list:
+            if candidate_url in seen_local:
+                continue
+            seen_local.add(candidate_url)
 
-    for image_url in _extract_product_images_from_url(affiliate_url):
-        candidates.append((image_url, "affiliate_html"))
+            image_bytes = download_and_validate_image(
+                candidate_url,
+                restrict_hosts=(source == "affiliate_html"),
+            )
+            if not image_bytes:
+                print("Kandidat gambar tidak valid:", source)
+                continue
 
+            if client is not None:
+                if product_id:
+                    try:
+                        client.table("products").update(
+                            {"image_url": candidate_url}
+                        ).eq("id", str(product_id)).execute()
+                    except Exception as exc:
+                        print("Gagal menyimpan products.image_url:", str(exc)[:200])
+
+                if catalog_id:
+                    try:
+                        client.table("affiliate_product_catalog").update(
+                            {"image_url": candidate_url}
+                        ).eq("id", str(catalog_id)).execute()
+                    except Exception as exc:
+                        print("Gagal menyimpan catalog.image_url:", str(exc)[:200])
+
+            print("Gambar produk ditemukan:", source)
+            return {
+                "image_url": candidate_url,
+                "image_bytes": image_bytes,
+                "source": source,
+                "search_query": query,
+            }
+        return None
+
+    # 1. Cek cepat link Shopee via HTTP standar (4.5s, tanpa menunggu Browserless)
+    resolved_affiliate_url = None
+    if affiliate_url and _valid_image_url(affiliate_url, restrict_hosts=True):
+        resolved_affiliate_url, quick_imgs = _quick_http_shopee_meta(str(affiliate_url))
+        if quick_imgs:
+            found = _try_candidates([(u, "affiliate_html") for u in quick_imgs])
+            if found:
+                return found
+
+    # 2. Pencarian cepat Google CSE (jika aktif & tidak terkena 403/429) + Bing Images (Shopee CDN)
+    fast_candidates: list[tuple[str, str]] = []
     for image_url in search_google_cse_images(query, num=5, shop_name=shop_name):
-        candidates.append((image_url, "google_cse"))
+        fast_candidates.append((image_url, "google_cse"))
+    for image_url in search_bing_images(query, num=8, shop_name=shop_name):
+        fast_candidates.append((image_url, "bing_images"))
 
-    seen = set()
+    if fast_candidates:
+        found = _try_candidates(fast_candidates)
+        if found:
+            return found
 
-    for candidate_url, source in candidates:
-        if candidate_url in seen:
-            continue
-
-        seen.add(candidate_url)
-
-        image_bytes = download_and_validate_image(
-            candidate_url,
-            restrict_hosts=(source == "affiliate_html"),
+    # 3. Fallback terakhir via Browserless /content hanya jika langkah cepat belum menemukan gambar
+    if affiliate_url and get_browserless_token():
+        target = (
+            resolved_affiliate_url
+            if resolved_affiliate_url and _host_is_allowed(urlparse(resolved_affiliate_url).hostname)
+            else str(affiliate_url)
         )
-
-        if not image_bytes:
-            print("Kandidat gambar tidak valid:", source)
-            continue
-
-        if client is not None:
-            if product_id:
-                try:
-                    client.table("products").update(
-                        {"image_url": candidate_url}
-                    ).eq("id", str(product_id)).execute()
-                except Exception as exc:
-                    print("Gagal menyimpan products.image_url:", str(exc)[:200])
-
-            if catalog_id:
-                try:
-                    client.table("affiliate_product_catalog").update(
-                        {"image_url": candidate_url}
-                    ).eq("id", str(catalog_id)).execute()
-                except Exception as exc:
-                    print("Gagal menyimpan catalog.image_url:", str(exc)[:200])
-
-        print("Gambar produk ditemukan:", source)
-
-        return {
-            "image_url": candidate_url,
-            "image_bytes": image_bytes,
-            "source": source,
-            "search_query": query,
-        }
+        if _valid_image_url(target, restrict_hosts=True):
+            browserless_imgs = _extract_product_images_via_browserless(target)
+            if browserless_imgs:
+                found = _try_candidates([(u, "affiliate_html") for u in browserless_imgs])
+                if found:
+                    return found
 
     print("Gambar produk belum ditemukan:", product_name)
 
