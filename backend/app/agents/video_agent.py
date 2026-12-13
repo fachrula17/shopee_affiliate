@@ -12,7 +12,10 @@ from app.services.gemini_service import generate_json
 from app.services.product_image_finder import resolve_product_image_reference
 
 
-def run_video_agent(run_id: UUID) -> dict:
+def run_video_agent(
+    run_id: UUID,
+    revision_context: dict | None = None,
+) -> dict:
     """
     Video Agent:
     1. Membaca hasil Research.
@@ -148,6 +151,9 @@ REFERENSI GAMBAR & ASET DESAIN:
 - Aset Desain Tersimpan: {json.dumps(design_assets_ref, ensure_ascii=False)}
 - Catatan Visual: {visual_ref_note}
 
+KONTEKS REVISI QUALITY AGENT:
+{json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
+
 Buat 1 storyboard video promosi vertikal (9:16) berdurasi TEPAT 30 detik yang memancing rasa penasaran calon customer terlebih dahulu (storytelling & soft-selling, bukan langsung jualan).
 
 Buat tepat 5 sampai 6 scene dengan total durasi tepat 30 detik:
@@ -160,6 +166,8 @@ Ketentuan:
 - Gunakan bahasa Indonesia yang natural dan ikuti sudut pandang persona pria dari Copywriter ("istriku" untuk produk wanita dewasa, "anakku" untuk produk anak perempuan, dan "saya" untuk produk pria/unisex).
 - Gunakan hanya fakta yang tersedia; jangan mengarang spesifikasi, harga, diskon, atau testimoni.
 - Video harus dapat diproduksi dengan gambar, teks, transisi, dan template lokal.
+- Jika konteks revisi tersedia, perbaiki scene/elemen storyboard yang diminta Quality Agent.
+- Pertahankan total durasi tepat 30 detik dan konsistensi dengan riset, copywriting, serta desain terbaru.
 
 Keluarkan JSON valid:
 

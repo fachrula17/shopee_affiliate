@@ -129,7 +129,10 @@ def _normalize_blueprint(blueprint: dict, platform_key: str) -> dict:
 
     return normalized
 
-def run_design_agent(run_id: UUID) -> dict:
+def run_design_agent(
+    run_id: UUID,
+    revision_context: dict | None = None,
+) -> dict:
     """
     Design Agent:
     1. Membaca hasil Research dan Copywriter.
@@ -272,6 +275,9 @@ Konten copywriting (soft selling):
 Riwayat konsep desain sebelumnya (DILARANG mengulang konsep, palet warna dominan, lighting, atau layout yang sama jika sudah pernah dipakai):
 {json.dumps(previous_concepts, ensure_ascii=False)}
 
+KONTEKS REVISI QUALITY AGENT:
+{json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
+
 Panduan inspirasi konsep berdasarkan kategori / karakter produk (kamu boleh berinovasi dan menyesuaikan secara kreatif):
 - Skincare / Kecantikan / Kosmetik -> Premium beauty campaign (layout_architecture: "premium_beauty_editorial")
 - Peralatan dapur / Masak / Minuman -> Lifestyle photography (layout_architecture: "lifestyle_split_warm")
@@ -298,6 +304,8 @@ Ketentuan wajib:
 - Copy pada visual (headline, badge_text, supporting_text, cta) harus soft selling, natural, memancing rasa penasaran (bukan hard-selling).
 - "badge_text": label singkat 2-4 kata non-fiktif (mis. "Favorit Banyak Orang", "Detail Bikin Penasaran", "Dipakai Tiap Hari").
 - "image_generation_prompt": deskripsi bahasa Inggris singkat untuk background studio/suasana TANPA teks/huruf apa pun.
+- Jika konteks revisi tersedia, perbaiki blueprint/platform/elemen visual yang disebut Quality Agent.
+- Pastikan hasil revisi tetap sesuai fakta riset dan copywriting terbaru.
 
 Keluarkan JSON valid sesuai skema tepat berikut:
 {{

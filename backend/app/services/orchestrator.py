@@ -14,15 +14,99 @@ from app.agents.quality_agent import run_quality_agent
 from app.agents.publishing_agent import run_publishing_agent
 
 
+MAX_REVISION_ROUNDS = 3
+
+# Agent yang bergantung pada hasil agent sebelumnya.
+DEPENDENTS = {
+    "research": ("copywriter", "design", "video"),
+    "copywriter": ("design", "video"),
+    "design": ("video",),
+    "video": (),
+}
+
+AGENT_ORDER = ("research", "copywriter", "design", "video")
+
+
+def _build_revision_plan(quality_data: dict, revision_round: int) -> dict:
+    """Membuat rencana revisi dan memasukkan agent hilir yang terdampak."""
+
+    direct_targets = {}
+    for target in quality_data.get("revision_targets", []):
+        agent = target["agent"]
+        direct_targets.setdefault(agent, []).append({
+            "reason": target["reason"],
+            "affected_sections": target.get("affected_sections", []),
+        })
+
+    scheduled = set(direct_targets)
+    changed_upstream = set(direct_targets)
+
+    # Cascade ke agent hilir agar hasil turunannya tidak memakai output lama.
+    for agent in AGENT_ORDER:
+        if agent in changed_upstream:
+            for dependent in DEPENDENTS[agent]:
+                scheduled.add(dependent)
+
+    plan = {}
+    for agent in AGENT_ORDER:
+        if agent not in scheduled:
+            continue
+
+        direct = direct_targets.get(agent, [])
+        upstream = [
+            source for source in AGENT_ORDER
+            if source in direct_targets and agent in _all_dependents(source)
+        ]
+
+        plan[agent] = {
+            "revision_round": revision_round,
+            "requested_by_quality": direct,
+            "upstream_agents_revised": upstream,
+            "instruction": (
+                "Perbaiki masalah yang ditentukan Quality Agent. "
+                "Jika agent ini dijalankan ulang karena perubahan agent hulu, "
+                "perbarui output agar konsisten dengan hasil terbaru dan "
+                "pertahankan bagian yang masih benar."
+            ),
+        }
+
+    return plan
+
+
+def _all_dependents(agent: str) -> set[str]:
+    result = set()
+    pending = list(DEPENDENTS.get(agent, ()))
+    while pending:
+        item = pending.pop()
+        if item in result:
+            continue
+        result.add(item)
+        pending.extend(DEPENDENTS.get(item, ()))
+    return result
+
+
+def _run_agent(agent_name: str, run_id: UUID, product_id: UUID, context: dict) -> dict:
+    if agent_name == "research":
+        return save_research_result(
+            run_id=run_id,
+            product_id=product_id,
+            revision_context=context,
+        )
+    if agent_name == "copywriter":
+        return run_copywriter_agent(run_id, revision_context=context)
+    if agent_name == "design":
+        return run_design_agent(run_id, revision_context=context)
+    if agent_name == "video":
+        return run_video_agent(run_id, revision_context=context)
+    raise RuntimeError(f"Agent tidak dikenal: {agent_name}")
+
+
 def run_sequential_workflow(run_id: UUID) -> dict:
-    """
-    Menjalankan seluruh agent secara berurutan.
-    """
+    """Menjalankan workflow, QA, revisi berantai, lalu publishing setelah approved."""
 
     client = db()
 
     try:
-        # 1. Validasi agent run
         run_response = (
             client.table("agent_runs")
             .select("*")
@@ -30,12 +114,10 @@ def run_sequential_workflow(run_id: UUID) -> dict:
             .limit(1)
             .execute()
         )
-
         if not run_response.data:
             raise RuntimeError("Agent run tidak ditemukan.")
 
         run = run_response.data[0]
-
         if run["status"] != "queued":
             raise RuntimeError(
                 "Workflow hanya bisa dimulai dari status queued. "
@@ -44,108 +126,124 @@ def run_sequential_workflow(run_id: UUID) -> dict:
 
         product_id = UUID(run["product_id"])
 
-        # 2. Validasi semua task masih queued
         task_response = (
             client.table("agent_tasks")
             .select("*")
             .eq("run_id", str(run_id))
             .execute()
         )
-
         tasks = task_response.data or []
 
-        required_agents = [
-            "research",
-            "copywriter",
-            "design",
-            "video",
-            "quality",
-            "publishing"
-        ]
-
+        required_agents = (
+            "research", "copywriter", "design", "video", "quality", "publishing"
+        )
         for agent_name in required_agents:
             task = next(
-                (
-                    item for item in tasks
-                    if item["agent_name"] == agent_name
-                ),
-                None
+                (item for item in tasks if item.get("agent_name") == agent_name),
+                None,
             )
-
-            if not task or task["status"] != "queued":
+            if not task or task.get("status") != "queued":
                 raise RuntimeError(
-                    f"Task {agent_name} tidak tersedia "
-                    "atau sudah pernah dijalankan."
+                    f"Task {agent_name} tidak tersedia atau bukan berstatus queued."
                 )
 
+        task_by_agent = {item["agent_name"]: item for item in tasks}
         results = []
+        revision_history = []
 
         client.table("agent_runs").update({
             "status": "running",
-            "current_agent": "research"
+            "current_agent": "research",
         }).eq("id", str(run_id)).execute()
 
-        # 3. Research
-        result = save_research_result(
-            run_id=run_id,
-            product_id=product_id
-        )
-        results.append(result)
+        # Putaran pertama: jalankan semua agent produksi.
+        for agent_name in AGENT_ORDER:
+            client.table("agent_runs").update({
+                "current_agent": agent_name,
+            }).eq("id", str(run_id)).execute()
+            result = _run_agent(agent_name, run_id, product_id, context={})
+            results.append(result)
 
-        # 4. Copywriter
-        result = run_copywriter_agent(run_id)
-        results.append(result)
+        # QA awal + maksimal tiga putaran revisi otomatis.
+        approved = False
+        quality_data = None
 
-        # 5. Design
-        result = run_design_agent(run_id)
-        results.append(result)
+        for qa_attempt in range(MAX_REVISION_ROUNDS + 1):
+            client.table("agent_runs").update({
+                "current_agent": "quality",
+            }).eq("id", str(run_id)).execute()
 
-        # 6. Video
-        result = run_video_agent(run_id)
-        results.append(result)
+            quality_result = run_quality_agent(run_id)
+            results.append(quality_result)
+            quality_data = quality_result["output_data"]
 
-        # 7. Quality
-        quality_result = run_quality_agent(run_id)
-        results.append(quality_result)
+            if quality_data.get("decision") == "approved":
+                approved = True
+                break
 
-        quality_data = quality_result["output_data"]
+            if qa_attempt >= MAX_REVISION_ROUNDS:
+                break
 
-        # 8. Hentikan workflow jika perlu revisi
-        if quality_data.get("decision") != "approved":
+            revision_round = qa_attempt + 1
+            plan = _build_revision_plan(quality_data, revision_round)
 
-            publishing_task = next(
-                item for item in tasks
-                if item["agent_name"] == "publishing"
-            )
+            revision_history.append({
+                "revision_round": revision_round,
+                "quality_summary": quality_data.get("summary", ""),
+                "revision_targets": quality_data.get("revision_targets", []),
+                "agents_reexecuted": list(plan.keys()),
+            })
 
+            for agent_name, context in plan.items():
+                client.table("agent_runs").update({
+                    "current_agent": agent_name,
+                }).eq("id", str(run_id)).execute()
+
+                result = _run_agent(
+                    agent_name,
+                    run_id,
+                    product_id,
+                    context=context,
+                )
+                results.append(result)
+
+        if not approved:
+            publishing_task = task_by_agent["publishing"]
             client.table("agent_tasks").update({
                 "status": "skipped",
+                "error_message": None,
                 "output_data": {
-                    "reason": "Quality Agent meminta revisi."
-                }
+                    "reason": "Quality Agent belum menyetujui hasil setelah batas revisi otomatis.",
+                },
             }).eq("id", publishing_task["id"]).execute()
 
+            final_output = {
+                "decision": "needs_revision",
+                "quality_result": quality_data,
+                "revision_history": revision_history,
+                "max_revision_rounds": MAX_REVISION_ROUNDS,
+            }
             client.table("agent_runs").update({
                 "status": "rejected",
                 "current_agent": "quality",
-                "final_output": {
-                    "decision": "needs_revision",
-                    "quality_result": quality_data
-                }
+                "final_output": final_output,
             }).eq("id", str(run_id)).execute()
 
             return {
                 "run_id": str(run_id),
                 "status": "needs_revision",
-                "results": results
+                "results": results,
+                "revision_history": revision_history,
             }
 
-        # 9. Publishing
-        
-        result = run_publishing_agent(run_id)
-        results.append(result)
+        # Publishing hanya boleh berjalan setelah QA approved.
+        client.table("agent_runs").update({
+            "current_agent": "publishing",
+        }).eq("id", str(run_id)).execute()
 
-        # Kirim notifikasi approval Telegram
+        publishing_result = run_publishing_agent(run_id)
+        results.append(publishing_result)
+
         chat_id = os.getenv("TELEGRAM_CHAT_ID")
         notifications_sent = 0
         notification_errors = []
@@ -172,10 +270,7 @@ def run_sequential_workflow(run_id: UUID) -> dict:
                 .eq("status", "pending_approval")
                 .execute()
             )
-
-            jobs = jobs_response.data or []
-
-            for job in jobs:
+            for job in jobs_response.data or []:
                 try:
                     send_approval_message_sync(
                         chat_id=chat_id,
@@ -183,33 +278,27 @@ def run_sequential_workflow(run_id: UUID) -> dict:
                         product_name=product_name,
                     )
                     notifications_sent += 1
-
                 except Exception as notification_error:
                     notification_errors.append({
                         "job_id": str(job["id"]),
-                        "error": str(notification_error)
+                        "error": str(notification_error),
                     })
 
         return {
             "run_id": str(run_id),
             "status": "waiting_approval",
             "results": results,
+            "revision_history": revision_history,
             "telegram_notifications": notifications_sent,
-            "telegram_notification_errors": notification_errors
+            "telegram_notification_errors": notification_errors,
         }
-
 
     except Exception as e:
         client.table("agent_runs").update({
             "status": "failed",
-            "final_output": {
-                "error": str(e)
-            }
+            "final_output": {"error": str(e)},
         }).eq("id", str(run_id)).execute()
-
-        raise RuntimeError(
-            f"Sequential workflow gagal: {str(e)}"
-        ) from e
+        raise RuntimeError(f"Sequential workflow gagal: {str(e)}") from e
 
 
 def run_sequential_workflow_background(run_id: UUID) -> None:
@@ -256,19 +345,18 @@ def list_agent_runs(limit: int = 20) -> list[dict]:
     for task in (tasks_resp.data or []):
         tasks_by_run.setdefault(task["run_id"], []).append(task)
 
-    enriched = []
-    for run in runs:
-        enriched.append({
+    return [
+        {
             **run,
             "product": products_by_id.get(run.get("product_id")),
             "tasks": tasks_by_run.get(run["id"], []),
-        })
-    return enriched
+        }
+        for run in runs
+    ]
 
 
 def get_agent_run_detail(run_id: UUID) -> dict:
     client = db()
-
     run_resp = (
         client.table("agent_runs")
         .select("*")
@@ -280,7 +368,6 @@ def get_agent_run_detail(run_id: UUID) -> dict:
         raise HTTPException(status_code=404, detail="Agent run tidak ditemukan.")
 
     run = run_resp.data[0]
-
     product = None
     if run.get("product_id"):
         prod_resp = (
@@ -326,7 +413,6 @@ def get_agent_run_detail(run_id: UUID) -> dict:
         .order("created_at")
         .execute()
     )
-
     return {
         "run": run,
         "product": product,

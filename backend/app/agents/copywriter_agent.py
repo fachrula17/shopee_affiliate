@@ -37,7 +37,10 @@ def _ensure_affiliate_link_in_content(
     return content_data
 
 
-def run_copywriter_agent(run_id: UUID) -> dict:
+def run_copywriter_agent(
+    run_id: UUID,
+    revision_context: dict | None = None,
+) -> dict:
     """
     Copywriter Agent:
     1. Mengambil hasil Research Agent.
@@ -113,7 +116,7 @@ def run_copywriter_agent(run_id: UUID) -> dict:
                 prod_row = prod_resp.data[0]
                 affiliate_url = prod_row.get("affiliate_url")
                 prod_status = prod_row.get("status")
-                if prod_status == "done":
+                if prod_status == "done" and not revision_context:
                     raise RuntimeError(
                         "Produk sudah berstatus done. Copywriter hanya mengerjakan produk berstatus waiting."
                     )
@@ -127,6 +130,9 @@ Gunakan hasil riset produk berikut:
 
 LINK AFFILIATE RESMI PRODUK (WAJIB DICANTUMKAN PERSIS APA ADANYA DI SETIAP POSTINGAN):
 {affiliate_url or "(gunakan link produk yang tersedia)"}
+
+KONTEKS REVISI QUALITY AGENT:
+{json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
 
 Tugas:
 Buat konten storytelling yang TERLIHAT REAL seperti pengalaman nyata sehari-hari (bukan tulisan iklan/robot) dengan konsep SOFT SELLING MAKSIMAL agar calon customer penasaran terlebih dahulu.
@@ -151,6 +157,8 @@ Aturan Penulisan Wajib:
 - Buat calon customer penasaran dulu di awal cerita sebelum membahas produknya.
 - WAJIB cantumkan link affiliate persis di dalam `cta` (atau `caption`) untuk SEMUA platform (`threads`, `instagram_reels`, `instagram_story`, `instagram`, `facebook`). Jangan ubah atau memendekkan URL-nya.
 - Gunakan hanya fakta dari riset; jangan mengarang spesifikasi, manfaat, atau klaim kesehatan.
+- Jika konteks revisi tersedia, prioritaskan bagian yang diminta Quality Agent.
+- Pertahankan bagian lain yang sudah benar, kecuali perlu disesuaikan agar konsisten.
 
 Keluarkan JSON valid dengan struktur:
 

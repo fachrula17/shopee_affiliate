@@ -15,6 +15,7 @@ def mark_task_running(
     client.table("agent_tasks").update({
         "status": "running",
         "started_at": now_utc_iso(),
+        "completed_at": None,
         "error_message": None,
     }).eq("id", task_id).execute()
 

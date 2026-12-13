@@ -86,7 +86,10 @@ def select_daily_recommended_products(
     return qualifying[:limit]
 
 
-def run_research_agent(product_id: UUID) -> dict:
+def run_research_agent(
+    product_id: UUID,
+    revision_context: dict | None = None,
+) -> dict:
     """
     Research Agent:
     1. Mengambil data produk dari Supabase.
@@ -121,6 +124,9 @@ Analisis informasi produk berikut:
 
 {json.dumps(product, ensure_ascii=False, default=str)}
 
+KONTEKS REVISI QUALITY AGENT:
+{json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
+
 Tugas:
 1. Identifikasi nama dan kategori produk.
 2. Ringkas informasi yang benar-benar tersedia.
@@ -129,6 +135,8 @@ Tugas:
 5. Jangan mengarang spesifikasi, harga, atau klaim.
 6. Jangan membuat klaim kesehatan atau hasil yang tidak terbukti.
 7. Tandai harga sebagai harga referensi yang dapat berubah.
+8. Jika ada konteks revisi, perbaiki riset sesuai arahan Quality Agent.
+   Jangan mengubah fakta yang sudah benar tanpa dasar dari data produk.
 
 Berikan hasil dalam format JSON:
 
@@ -176,7 +184,8 @@ Keluarkan JSON yang valid tanpa markdown.
 
 def save_research_result(
     run_id: UUID,
-    product_id: UUID
+    product_id: UUID,
+    revision_context: dict | None = None,
 ) -> dict:
     """
     Menjalankan Research Agent dan menyimpan
@@ -209,7 +218,7 @@ def save_research_result(
 
         try:
             # Jalankan Research Agent
-            result = run_research_agent(product_id)
+            result = run_research_agent(product_id, revision_context=revision_context)
 
             # Simpan hasil
             mark_task_done(client, task["id"], result["output_data"])
