@@ -72,6 +72,8 @@ from app.services.social_account_service import (
     disconnect_social_account,
 )
 
+from playwright.sync_api import sync_playwright
+
 load_dotenv()
 
 
@@ -2122,4 +2124,55 @@ def social_account_detail(account_id: str):
         raise HTTPException(
             status_code=500,
             detail=f"Gagal mengambil detail akun: {str(e)}"
+        )
+
+@app.get("/browserless-test")
+def browserless_test():
+    token = os.getenv("BROWSERLESS_TOKEN")
+
+    if not token:
+        raise HTTPException(
+            status_code=500,
+            detail="BROWSERLESS_TOKEN belum dikonfigurasi."
+        )
+
+    ws_endpoint = (
+        f"wss://production-sfo.browserless.io?token={token}"
+    )
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(
+                ws_endpoint,
+                timeout=20000
+            )
+
+            try:
+                context = browser.contexts[0]
+                page = context.new_page()
+
+                page.goto(
+                    "https://example.com",
+                    wait_until="domcontentloaded",
+                    timeout=20000
+                )
+
+                title = page.title()
+                page.close()
+
+                return {
+                    "success": True,
+                    "message": "Browserless berhasil terhubung.",
+                    "browser": "Chromium",
+                    "page_title": title
+                }
+
+            finally:
+                browser.close()
+
+    except Exception:
+        print("Browserless connection test failed.")
+        raise HTTPException(
+            status_code=502,
+            detail="Koneksi Browserless gagal. Periksa token dan konfigurasi."
         )
