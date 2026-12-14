@@ -124,20 +124,6 @@ def _get_platform_strategy(
 def _get_required_platforms(
     strategy: dict,
 ) -> dict[str, dict]:
-    """
-    Menghasilkan strategi platform yang valid.
-
-    Contoh:
-    {
-        "facebook": {
-            "content_format": "video"
-        },
-        "threads": {
-            "content_format": "image"
-        }
-    }
-    """
-
     result = {}
 
     for raw_platform, config in strategy.items():
@@ -489,9 +475,11 @@ def _build_publishing_job(
                 f"untuk platform {platform}."
             )
 
+        # media_type harus NULL karena constraint database
+        # hanya mengizinkan NULL, image, dan video.
         return {
             **base_job,
-            "media_type": "text",
+            "media_type": None,
             "placement": None,
             "media_path": None,
             "media_bucket": None,
