@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 AgentName = Literal[
     "manager",
     "research",
+    "content_analyze",
     "copywriter",
     "design",
     "video",

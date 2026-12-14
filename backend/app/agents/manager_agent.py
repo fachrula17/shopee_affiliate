@@ -10,6 +10,7 @@ from app.schemas.agent_schema import AgentName
 # Urutan kerja agent dalam virtual office
 AGENT_WORKFLOW: list[AgentName] = [
     "research",
+    "content_analyze",
     "copywriter",
     "design",
     "video",
@@ -66,7 +67,7 @@ def create_agent_run(product_id: UUID) -> dict:
         run = run_response.data[0]
         run_id = run["id"]
 
-        # Buat daftar tugas
+        # Buat daftar tugas agent
         tasks = []
 
         for sequence, agent_name in enumerate(

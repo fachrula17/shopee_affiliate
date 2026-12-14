@@ -1,6 +1,7 @@
 
 import io
 import json
+import logging
 import os
 import tempfile
 import textwrap
@@ -8,7 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 import imageio_ffmpeg
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from app.agents.task_helpers import (
     mark_task_done,
@@ -17,251 +18,617 @@ from app.agents.task_helpers import (
 )
 from app.services.database import db
 from app.services.gemini_service import generate_json
-from app.services.product_image_finder import resolve_product_image_reference
 
+
+logger = logging.getLogger(__name__)
 
 BUCKET_NAME = "image-assets"
+VIDEO_STORAGE_PREFIX = "videos"
 
 VIDEO_WIDTH = 720
 VIDEO_HEIGHT = 1280
 VIDEO_FPS = 24
-VIDEO_DURATION = 30
 
-VIDEO_STORAGE_PREFIX = "videos"
+VIDEO_MIN_DURATION = 15
+VIDEO_MAX_DURATION = 20
+VIDEO_DEFAULT_DURATION = 17
+
+SCENE_COUNT = 5
 
 
-def _load_font(size: int):
-    """Mencari font yang mendukung karakter bahasa Indonesia."""
+# ---------------------------------------------------------
+# BASIC HELPERS
+# ---------------------------------------------------------
 
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        "DejaVuSans-Bold.ttf",
-    ]
+def _to_dict(value):
+    if isinstance(value, dict):
+        return value
 
-    for font_path in candidates:
-        if os.path.exists(font_path):
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    return {}
+
+
+def _safe_text(value, default=""):
+    if value is None:
+        return default
+
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+
+    return str(value).strip()
+
+
+def _clamp_duration(value):
+    try:
+        duration = int(float(value))
+    except (TypeError, ValueError):
+        duration = VIDEO_DEFAULT_DURATION
+
+    return max(
+        VIDEO_MIN_DURATION,
+        min(VIDEO_MAX_DURATION, duration),
+    )
+
+
+def _load_font(size, bold=False):
+    candidates = []
+
+    if bold:
+        candidates.extend([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        ])
+    else:
+        candidates.extend([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        ])
+
+    for candidate in candidates:
+        if os.path.exists(candidate):
             try:
-                return ImageFont.truetype(font_path, size=size)
+                return ImageFont.truetype(candidate, size=size)
             except Exception:
                 pass
 
     return ImageFont.load_default()
 
 
-def _download_storage_image(client, image_path: str):
-    """Mengunduh gambar dari bucket Supabase private."""
+def _wrap_text(value, max_chars=29):
+    value = _safe_text(value)
 
-    if not image_path:
-        return None
-
-    try:
-        result = client.storage.from_(BUCKET_NAME).download(image_path)
-
-        if isinstance(result, bytes):
-            return result
-
-        if hasattr(result, "data"):
-            data = result.data
-            if isinstance(data, bytes):
-                return data
-
-        return None
-
-    except Exception as exc:
-        print(f"Gagal mengunduh gambar {image_path}: {exc}")
-        return None
-
-
-def _wrap_text(text: str, max_chars: int = 30):
-    """Membagi teks agar tidak terlalu panjang di layar."""
-
-    text = str(text or "").strip()
-
-    if not text:
+    if not value:
         return []
 
     return textwrap.wrap(
-        text,
+        value,
         width=max_chars,
         break_long_words=False,
         break_on_hyphens=False,
     )
 
 
-def _create_scene_frame(
-    source_image,
-    scene: dict,
-    scene_number: int,
-    total_scenes: int,
-):
-    """Membuat satu frame vertikal dengan gambar dan teks scene."""
+def _extract_scene_text(item):
+    if isinstance(item, str):
+        return item.strip()
 
-    if source_image:
-        background = ImageOps.fit(
-            source_image.convert("RGB"),
-            (VIDEO_WIDTH, VIDEO_HEIGHT),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.5),
+    if isinstance(item, dict):
+        for key in (
+            "description",
+            "visual",
+            "action",
+            "scene",
+            "narration",
+            "text",
+            "title",
+        ):
+            value = item.get(key)
+            if value:
+                return _safe_text(value)
+
+    return ""
+
+
+def _allocate_scene_durations(total_duration):
+    """
+    Membagi durasi menjadi 5 scene.
+    Total durasi selalu sama dengan target.
+    """
+    base = total_duration // SCENE_COUNT
+    remainder = total_duration % SCENE_COUNT
+
+    durations = []
+
+    for index in range(SCENE_COUNT):
+        durations.append(base + (1 if index < remainder else 0))
+
+    return durations
+
+
+# ---------------------------------------------------------
+# STORAGE HELPERS
+# ---------------------------------------------------------
+
+def _download_storage_image(client, image_path):
+    if not image_path:
+        return None
+
+    try:
+        result = (
+            client.storage
+            .from_(BUCKET_NAME)
+            .download(str(image_path))
         )
-    else:
+
+        if result:
+            return result
+
+    except Exception as exc:
+        logger.warning(
+            "Gagal download image asset %s: %s",
+            image_path,
+            exc,
+        )
+
+    return None
+
+
+def _upload_video(client, run_id, local_path):
+    storage_path = (
+        f"{VIDEO_STORAGE_PREFIX}/"
+        f"{run_id}/video_{run_id}.mp4"
+    )
+
+    with open(local_path, "rb") as file:
+        video_bytes = file.read()
+
+    client.storage.from_(BUCKET_NAME).upload(
+        storage_path,
+        video_bytes,
+        file_options={
+            "content-type": "video/mp4",
+            "upsert": "true",
+        },
+    )
+
+    return {
+        "video_bucket": BUCKET_NAME,
+        "video_storage_bucket": BUCKET_NAME,
+        "video_path": storage_path,
+        "video_mime_type": "video/mp4",
+        "video_file_size": len(video_bytes),
+    }
+
+
+# ---------------------------------------------------------
+# VIDEO BRIEF
+# ---------------------------------------------------------
+
+def _build_local_storyboard(
+    video_brief,
+    research_data,
+    copywriter_data,
+    product,
+    duration,
+):
+    """
+    Storyboard lokal tanpa AI.
+    Isi scene menggunakan brief dan data yang sudah tersedia.
+    Tidak membuat klaim spesifikasi produk baru.
+    """
+
+    video_brief = _to_dict(video_brief)
+    research_data = _to_dict(research_data)
+    copywriter_data = _to_dict(copywriter_data)
+
+    product_name = _safe_text(
+        product.get("name"),
+        "Produk pilihan",
+    )
+
+    main_concept = _safe_text(
+        video_brief.get("main_concept"),
+        f"Perkenalkan {product_name} secara natural.",
+    )
+
+    hook = _safe_text(
+        video_brief.get("hook_3s"),
+        f"Lagi mencari {product_name}?",
+    )
+
+    visual_direction = _safe_text(
+        video_brief.get("visual_direction"),
+        "Tampilan produk yang bersih, modern, dan natural.",
+    )
+
+    soft_cta = _safe_text(
+        video_brief.get("soft_cta"),
+        "Cek detail produknya melalui tautan yang tersedia.",
+    )
+
+    sequence = video_brief.get("scene_sequence") or []
+
+    sequence_text = [
+        _extract_scene_text(item)
+        for item in sequence
+    ]
+    sequence_text = [item for item in sequence_text if item]
+
+    # Ambil fakta yang tersedia dari hasil Research.
+    research_summary = ""
+
+    for key in (
+        "product_analysis",
+        "key_findings",
+        "product_facts",
+        "summary",
+        "research_summary",
+    ):
+        value = research_data.get(key)
+
+        if isinstance(value, str) and value.strip():
+            research_summary = value.strip()
+            break
+
+        if isinstance(value, dict):
+            research_summary = _safe_text(value)
+            break
+
+    scenes = [
+        {
+            "title": "HOOK",
+            "visual": visual_direction,
+            "narration": hook,
+            "subtitle": hook,
+        },
+        {
+            "title": "CERITA",
+            "visual": sequence_text[0] if len(sequence_text) > 0 else main_concept,
+            "narration": sequence_text[0] if len(sequence_text) > 0 else main_concept,
+            "subtitle": sequence_text[0] if len(sequence_text) > 0 else main_concept,
+        },
+        {
+            "title": "KENALI PRODUK",
+            "visual": sequence_text[1] if len(sequence_text) > 1 else product_name,
+            "narration": sequence_text[1] if len(sequence_text) > 1 else product_name,
+            "subtitle": product_name,
+        },
+        {
+            "title": "PERTIMBANGAN",
+            "visual": sequence_text[2] if len(sequence_text) > 2 else research_summary or main_concept,
+            "narration": sequence_text[2] if len(sequence_text) > 2 else main_concept,
+            "subtitle": sequence_text[2] if len(sequence_text) > 2 else main_concept,
+        },
+        {
+            "title": "PENUTUP",
+            "visual": visual_direction,
+            "narration": soft_cta,
+            "subtitle": soft_cta,
+        },
+    ]
+
+    durations = _allocate_scene_durations(duration)
+
+    for index, scene in enumerate(scenes):
+        scene["duration_seconds"] = durations[index]
+        scene["scene_number"] = index + 1
+
+    return {
+        "video_title": f"Video {product_name}",
+        "main_concept": main_concept,
+        "duration_seconds": duration,
+        "aspect_ratio": "9:16",
+        "fps": VIDEO_FPS,
+        "visual_direction": visual_direction,
+        "scenes": scenes,
+        "background_music": {
+            "type": "none",
+            "note": "Tambahkan musik bebas lisensi saat editing jika diperlukan.",
+        },
+        "closing_cta": soft_cta,
+        "storyboard_source": "local_fallback",
+    }
+
+
+# ---------------------------------------------------------
+# STORYBOARD VALIDATION
+# ---------------------------------------------------------
+
+def _validate_storyboard(video_data, fallback_data, duration):
+    video_data = _to_dict(video_data)
+
+    scenes = video_data.get("scenes")
+
+    if not isinstance(scenes, list) or len(scenes) < 3:
+        return fallback_data
+
+    normalized_scenes = []
+
+    for index, scene in enumerate(scenes[:SCENE_COUNT]):
+        if not isinstance(scene, dict):
+            scene = {
+                "title": f"SCENE {index + 1}",
+                "visual": _safe_text(scene),
+                "narration": _safe_text(scene),
+                "subtitle": _safe_text(scene),
+            }
+
+        normalized_scenes.append({
+            "scene_number": index + 1,
+            "title": _safe_text(
+                scene.get("title"),
+                f"SCENE {index + 1}",
+            ),
+            "visual": _safe_text(
+                scene.get("visual"),
+                scene.get("description", ""),
+            ),
+            "narration": _safe_text(
+                scene.get("narration"),
+                scene.get("voice_over", ""),
+            ),
+            "subtitle": _safe_text(
+                scene.get("subtitle"),
+                scene.get("narration", ""),
+            ),
+        })
+
+    while len(normalized_scenes) < SCENE_COUNT:
+        normalized_scenes.append(
+            fallback_data["scenes"][len(normalized_scenes)]
+        )
+
+    durations = _allocate_scene_durations(duration)
+
+    for index, scene in enumerate(normalized_scenes):
+        scene["duration_seconds"] = durations[index]
+
+    result = {
+        **fallback_data,
+        **video_data,
+        "duration_seconds": duration,
+        "aspect_ratio": "9:16",
+        "fps": VIDEO_FPS,
+        "scenes": normalized_scenes,
+        "storyboard_source": "gemini",
+    }
+
+    return result
+
+
+# ---------------------------------------------------------
+# IMAGE FRAME GENERATION
+# ---------------------------------------------------------
+
+def _prepare_background(source_image):
+    if source_image is None:
         background = Image.new(
             "RGB",
             (VIDEO_WIDTH, VIDEO_HEIGHT),
-            (28, 31, 38),
+            (27, 29, 42),
         )
 
-    # Lapisan gelap agar teks lebih mudah dibaca.
+        draw = ImageDraw.Draw(background)
+
+        # Gradient sederhana tanpa dependensi tambahan.
+        for y in range(VIDEO_HEIGHT):
+            ratio = y / VIDEO_HEIGHT
+            color = (
+                int(24 + 20 * ratio),
+                int(28 + 12 * ratio),
+                int(45 + 35 * ratio),
+            )
+            draw.line(
+                (0, y, VIDEO_WIDTH, y),
+                fill=color,
+            )
+
+        return background
+
+    image = source_image.convert("RGB")
+
+    # Gunakan background blur agar gambar produk tidak terpotong.
+    background = ImageOps.fit(
+        image,
+        (VIDEO_WIDTH, VIDEO_HEIGHT),
+    ).filter(ImageFilter.GaussianBlur(radius=22))
+
+    overlay = Image.new(
+        "RGBA",
+        (VIDEO_WIDTH, VIDEO_HEIGHT),
+        (10, 12, 20, 95),
+    )
+
+    background = Image.alpha_composite(
+        background.convert("RGBA"),
+        overlay,
+    ).convert("RGB")
+
+    foreground = ImageOps.contain(
+        image,
+        (VIDEO_WIDTH - 100, 760),
+    )
+
+    x = (VIDEO_WIDTH - foreground.width) // 2
+    y = 140 + (760 - foreground.height) // 2
+
+    background.paste(foreground, (x, y))
+
+    return background
+
+
+def _create_scene_frame(
+    source_image,
+    scene,
+    scene_number,
+    total_scenes,
+):
+    frame = _prepare_background(source_image)
+
+    # Overlay gelap di bagian bawah agar teks terbaca.
     overlay = Image.new(
         "RGBA",
         (VIDEO_WIDTH, VIDEO_HEIGHT),
         (0, 0, 0, 0),
     )
 
-    draw_overlay = ImageDraw.Draw(overlay)
+    overlay_draw = ImageDraw.Draw(overlay)
 
-    draw_overlay.rectangle(
-        (0, 760, VIDEO_WIDTH, VIDEO_HEIGHT),
-        fill=(0, 0, 0, 175),
+    overlay_draw.rectangle(
+        (0, 850, VIDEO_WIDTH, VIDEO_HEIGHT),
+        fill=(8, 10, 18, 205),
     )
 
-    background = Image.alpha_composite(
-        background.convert("RGBA"),
+    frame = Image.alpha_composite(
+        frame.convert("RGBA"),
         overlay,
     )
 
-    draw = ImageDraw.Draw(background)
+    draw = ImageDraw.Draw(frame)
 
-    title_font = _load_font(43)
-    body_font = _load_font(32)
-    small_font = _load_font(23)
+    title_font = _load_font(38, bold=True)
+    body_font = _load_font(29)
+    small_font = _load_font(20)
 
-    text_overlay = str(scene.get("text_overlay") or "").strip()
-    subtitle = str(
-        scene.get("voiceover_or_subtitle") or ""
-    ).strip()
-
-    # Nomor scene.
-    draw.text(
-        (45, 815),
-        f"SCENE {scene_number}/{total_scenes}",
-        font=small_font,
-        fill=(220, 220, 220, 255),
+    title = _safe_text(
+        scene.get("title"),
+        f"SCENE {scene_number}",
     )
 
-    # Teks utama.
-    y_position = 865
+    subtitle = _safe_text(
+        scene.get("subtitle"),
+        scene.get("narration", ""),
+    )
 
-    for line in _wrap_text(text_overlay, 25)[:3]:
+    visual = _safe_text(scene.get("visual"))
+
+    # Judul scene.
+    draw.text(
+        (48, 890),
+        title[:45],
+        font=title_font,
+        fill=(255, 255, 255, 255),
+        stroke_width=1,
+        stroke_fill=(0, 0, 0, 180),
+    )
+
+    # Subtitle.
+    lines = _wrap_text(subtitle, max_chars=31)
+
+    y = 965
+
+    for line in lines[:4]:
         draw.text(
-            (45, y_position),
-            line,
-            font=title_font,
-            fill=(255, 255, 255, 255),
-            stroke_width=1,
-            stroke_fill=(0, 0, 0, 180),
-        )
-        y_position += 58
-
-    # Subtitle atau voiceover.
-    y_position += 20
-
-    for line in _wrap_text(subtitle, 38)[:4]:
-        draw.text(
-            (45, y_position),
+            (48, y),
             line,
             font=body_font,
-            fill=(235, 235, 235, 255),
+            fill=(255, 255, 255, 255),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0, 150),
         )
-        y_position += 43
+        y += 43
 
-    # Indikator urutan scene.
-    progress_width = int(
-        VIDEO_WIDTH * scene_number / total_scenes
-    )
-
-    draw.rectangle(
-        (0, VIDEO_HEIGHT - 12, VIDEO_WIDTH, VIDEO_HEIGHT),
-        fill=(255, 255, 255, 65),
-    )
-
-    draw.rectangle(
-        (0, VIDEO_HEIGHT - 12, progress_width, VIDEO_HEIGHT),
-        fill=(255, 255, 255, 255),
-    )
-
-    return background.convert("RGB")
-
-
-def _validate_storyboard(video_data: dict):
-    """Memastikan storyboard sesuai spesifikasi video."""
-
-    if not isinstance(video_data, dict):
-        raise RuntimeError("Output Video Agent bukan JSON object.")
-
-    scenes = video_data.get("scenes")
-
-    if not isinstance(scenes, list):
-        raise RuntimeError("Storyboard tidak memiliki daftar scenes.")
-
-    if not 5 <= len(scenes) <= 6:
-        raise RuntimeError(
-            f"Storyboard harus memiliki 5-6 scene, ditemukan {len(scenes)}."
+    # Arah visual kecil untuk informasi scene.
+    if visual and not subtitle:
+        draw.text(
+            (48, 1130),
+            visual[:65],
+            font=small_font,
+            fill=(220, 220, 225, 255),
         )
 
-    total_duration = 0
+    # Indikator scene.
+    draw.text(
+        (48, 70),
+        f"{scene_number:02d} / {total_scenes:02d}",
+        font=small_font,
+        fill=(255, 255, 255, 230),
+    )
 
-    for index, scene in enumerate(scenes, start=1):
-        if not isinstance(scene, dict):
-            raise RuntimeError(f"Scene {index} tidak valid.")
+    # Progress bar.
+    bar_width = VIDEO_WIDTH - 96
+    progress = int(bar_width * scene_number / total_scenes)
 
-        try:
-            duration = int(scene.get("duration_seconds", 0))
-        except (TypeError, ValueError):
-            raise RuntimeError(
-                f"Durasi scene {index} tidak valid."
-            )
+    draw.rounded_rectangle(
+        (48, 1200, 48 + bar_width, 1210),
+        radius=5,
+        fill=(255, 255, 255, 75),
+    )
 
-        if duration <= 0:
-            raise RuntimeError(
-                f"Durasi scene {index} harus lebih dari 0."
-            )
+    draw.rounded_rectangle(
+        (48, 1200, 48 + progress, 1210),
+        radius=5,
+        fill=(255, 255, 255, 240),
+    )
 
-        scene["scene_number"] = index
-        scene["duration_seconds"] = duration
+    return frame.convert("RGB")
 
-        total_duration += duration
 
-    if total_duration != VIDEO_DURATION:
-        raise RuntimeError(
-            f"Total durasi storyboard harus 30 detik, "
-            f"tetapi hasilnya {total_duration} detik."
+# ---------------------------------------------------------
+# VIDEO RENDERER
+# ---------------------------------------------------------
+
+def _iter_scene_frames(frame, duration_seconds):
+    """
+    Gerakan Ken Burns sederhana:
+    crop bergeser secara perlahan dari frame yang diperbesar.
+    Tidak membutuhkan layanan video AI.
+    """
+
+    enlarged_width = int(VIDEO_WIDTH * 1.045)
+    enlarged_height = int(VIDEO_HEIGHT * 1.045)
+
+    enlarged = frame.resize(
+        (enlarged_width, enlarged_height),
+        Image.Resampling.LANCZOS,
+    )
+
+    max_x = enlarged_width - VIDEO_WIDTH
+    max_y = enlarged_height - VIDEO_HEIGHT
+
+    total_frames = int(duration_seconds * VIDEO_FPS)
+
+    for frame_index in range(total_frames):
+        progress = (
+            frame_index / max(total_frames - 1, 1)
         )
 
-    video_data["duration_seconds"] = VIDEO_DURATION
-    video_data["aspect_ratio"] = "9:16"
+        # Gerakan diagonal yang sangat halus.
+        x = int(max_x * progress)
+        y = int(max_y * (1 - progress))
 
-    return video_data
+        yield enlarged.crop((
+            x,
+            y,
+            x + VIDEO_WIDTH,
+            y + VIDEO_HEIGHT,
+        ))
 
 
-def _render_video(
-    output_path: str,
-    video_data: dict,
-    design_images: list,
-):
-    """Merender storyboard menjadi MP4 menggunakan FFmpeg."""
-
+def _render_video(output_path, video_data, design_images):
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
     scenes = video_data["scenes"]
+    durations = [
+        int(scene["duration_seconds"])
+        for scene in scenes
+    ]
+
+    expected_duration = sum(durations)
 
     writer = imageio_ffmpeg.write_frames(
-        output_path,
+        str(output_path),
         size=(VIDEO_WIDTH, VIDEO_HEIGHT),
-        fps=VIDEO_FPS,
-        codec="libx264",
         pix_fmt_in="rgb24",
         pix_fmt_out="yuv420p",
+        fps=VIDEO_FPS,
+        codec="libx264",
         quality=7,
         macro_block_size=2,
         ffmpeg_log_level="error",
@@ -270,134 +637,127 @@ def _render_video(
             "+faststart",
             "-preset",
             "ultrafast",
+            "-t",
+            str(expected_duration),
         ],
     )
 
-    try:
-        writer.send(None)
+    writer.send(None)
 
+    try:
         for index, scene in enumerate(scenes):
-            source_image = (
-                design_images[index % len(design_images)]
-                if design_images
-                else None
-            )
+            source_image = None
+
+            if design_images:
+                source_image = design_images[
+                    index % len(design_images)
+                ]
 
             frame = _create_scene_frame(
-                source_image=source_image,
-                scene=scene,
-                scene_number=index + 1,
-                total_scenes=len(scenes),
+                source_image,
+                scene,
+                index + 1,
+                len(scenes),
             )
 
-            frame_bytes = frame.tobytes()
-
-            frame_count = (
-                int(scene["duration_seconds"]) * VIDEO_FPS
-            )
-
-            for _ in range(frame_count):
-                writer.send(frame_bytes)
+            for video_frame in _iter_scene_frames(
+                frame,
+                durations[index],
+            ):
+                writer.send(
+                    video_frame.tobytes()
+                )
 
     finally:
         writer.close()
 
-    if not os.path.exists(output_path):
-        raise RuntimeError("File video tidak berhasil dibuat.")
-
-    if os.path.getsize(output_path) <= 0:
-        raise RuntimeError("File video yang dihasilkan kosong.")
-
-    return output_path
-
-
-def _upload_video(client, run_id: UUID, local_path: str):
-    """Mengunggah MP4 ke bucket image-assets."""
-
-    storage_path = (
-        f"{VIDEO_STORAGE_PREFIX}/{run_id}/"
-        f"video_{run_id}.mp4"
-    )
-
-    with open(local_path, "rb") as video_file:
-        client.storage.from_(BUCKET_NAME).upload(
-            path=storage_path,
-            file=video_file,
-            file_options={
-                "content-type": "video/mp4",
-                "upsert": "true",
-            },
+    if (
+        not os.path.exists(output_path)
+        or os.path.getsize(output_path) <= 0
+    ):
+        raise RuntimeError(
+            "FFmpeg tidak menghasilkan file video."
         )
 
-    return storage_path
+    return {
+        "video_duration_seconds": expected_duration,
+        "video_width": VIDEO_WIDTH,
+        "video_height": VIDEO_HEIGHT,
+        "video_fps": VIDEO_FPS,
+        "video_codec": "libx264",
+    }
 
+
+# ---------------------------------------------------------
+# MAIN AGENT
+# ---------------------------------------------------------
 
 def run_video_agent(
     run_id: UUID,
     revision_context: dict | None = None,
-) -> dict:
-    """
-    Video Agent:
-    1. Membaca hasil Research, Copywriter, dan Design.
-    2. Membuat storyboard dengan Gemini.
-    3. Memvalidasi storyboard 30 detik.
-    4. Merender video MP4 vertikal 9:16.
-    5. Mengunggah video ke Supabase Storage.
-    6. Menyimpan hasil ke agent_tasks.
-    """
-
+):
     client = db()
+
     video_task_id = None
 
     try:
-        response = (
+        # ---------------------------------------------
+        # 1. Load all tasks
+        # ---------------------------------------------
+
+        task_rows = (
             client.table("agent_tasks")
             .select("*")
             .eq("run_id", str(run_id))
             .execute()
+            .data
+            or []
         )
-
-        tasks = response.data or []
-
-        required_agents = [
-            "research",
-            "copywriter",
-            "design",
-        ]
 
         agent_results = {}
 
-        for agent_name in required_agents:
-            task = next(
-                (
-                    item
-                    for item in tasks
-                    if item.get("agent_name") == agent_name
-                    and item.get("status") == "done"
-                ),
-                None,
-            )
+        for task in task_rows:
+            agent_name = task.get("agent_name")
 
-            if not task:
+            if agent_name:
+                agent_results[agent_name] = task
+
+        required_agents = ("research", "copywriter")
+
+        for agent_name in required_agents:
+            task = agent_results.get(agent_name)
+
+            if not task or task.get("status") != "done":
                 raise RuntimeError(
-                    f"Hasil {agent_name} belum tersedia."
+                    f"Task {agent_name} belum selesai."
                 )
 
-            agent_results[agent_name] = task.get("output_data") or {}
+        content_task = agent_results.get("content_analyze")
 
-        video_task = next(
-            (
-                item
-                for item in tasks
-                if item.get("agent_name") == "video"
-            ),
-            None,
-        )
+        if not content_task or content_task.get("status") != "done":
+            raise RuntimeError(
+                "Content Analyze harus selesai sebelum Video Agent."
+            )
+
+        # Design boleh skipped untuk video-only.
+        design_task = agent_results.get("design")
+
+        if design_task:
+            design_status = design_task.get("status")
+
+            if design_status not in ("done", "skipped"):
+                raise RuntimeError(
+                    "Design Agent belum selesai atau belum di-skip."
+                )
+
+        video_task = agent_results.get("video")
 
         if not video_task:
-            raise RuntimeError("Video task tidak ditemukan.")
+            raise RuntimeError(
+                "Task Video Agent tidak ditemukan."
+            )
 
-        video_task_id = video_task["id"]
+        video_task_id = video_task.get("id")
 
         mark_task_running(
             client,
@@ -406,99 +766,91 @@ def run_video_agent(
             "video",
         )
 
-        # --------------------------------------------------
-        # 1. Ambil data produk dan foto referensi
-        # --------------------------------------------------
+        # ---------------------------------------------
+        # 2. Read previous agent outputs
+        # ---------------------------------------------
 
-        product_image_url = None
-        product_image_bytes = None
-
-        product_name_hint = str(
-            (agent_results["research"] or {}).get("product_name") or ""
+        research_data = _to_dict(
+            agent_results["research"].get("output_data")
         )
 
-        affiliate_url_hint = None
-        category_hint = None
+        copywriter_data = _to_dict(
+            agent_results["copywriter"].get("output_data")
+        )
 
-        run_resp = (
+        content_data = _to_dict(
+            content_task.get("output_data")
+        )
+
+        design_data = _to_dict(
+            design_task.get("output_data")
+            if design_task
+            else {}
+        )
+
+        video_brief = _to_dict(
+            content_data.get("video_brief")
+        )
+
+        # ---------------------------------------------
+        # 3. Read product
+        # ---------------------------------------------
+
+        run_rows = (
             client.table("agent_runs")
             .select("product_id")
             .eq("id", str(run_id))
             .limit(1)
             .execute()
+            .data
+            or []
         )
 
-        run_rows = run_resp.data or []
-        product_id = run_rows[0].get("product_id") if run_rows else None
-
-        if product_id:
-            prod_resp = (
-                client.table("products")
-                .select(
-                    "name, category, image_url, affiliate_url"
-                )
-                .eq("id", product_id)
-                .limit(1)
-                .execute()
+        if not run_rows:
+            raise RuntimeError(
+                "Data agent_runs tidak ditemukan."
             )
 
-            if prod_resp.data:
-                product = prod_resp.data[0]
+        product_id = run_rows[0].get("product_id")
 
-                product_image_url = product.get("image_url")
-                product_name_hint = (
-                    product.get("name") or product_name_hint
-                )
-                affiliate_url_hint = product.get("affiliate_url")
-                category_hint = product.get("category")
+        product_rows = (
+            client.table("products")
+            .select(
+                "name, category, image_url, affiliate_url"
+            )
+            .eq("id", product_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
 
-            if product_image_url or product_name_hint:
-                try:
-                    image_reference = resolve_product_image_reference(
-                        client=client,
-                        product_id=str(product_id),
-                        product_name=product_name_hint,
-                        affiliate_url=affiliate_url_hint,
-                        existing_image_url=product_image_url,
-                        category=category_hint,
-                    )
+        if not product_rows:
+            raise RuntimeError(
+                "Data produk tidak ditemukan."
+            )
 
-                    product_image_url = (
-                        image_reference.get("image_url")
-                        or product_image_url
-                    )
+        product = product_rows[0]
 
-                    product_image_bytes = image_reference.get(
-                        "image_bytes"
-                    )
+        # ---------------------------------------------
+        # 4. Read design image assets (optional)
+        # ---------------------------------------------
 
-                except Exception as exc:
-                    print(
-                        f"Gagal mengambil referensi foto produk: {exc}"
-                    )
-
-        # --------------------------------------------------
-        # 2. Ambil gambar hasil Design Agent
-        # --------------------------------------------------
-
-        assets_resp = (
+        asset_rows = (
             client.table("image_assets")
             .select(
                 "id, platform, aspect_ratio, image_path, title"
             )
             .eq("run_id", str(run_id))
             .execute()
+            .data
+            or []
         )
-
-        design_assets = assets_resp.data or []
 
         design_images = []
 
-        for asset in design_assets:
+        for asset in asset_rows:
             image_path = asset.get("image_path")
-
-            if not image_path:
-                continue
 
             image_bytes = _download_storage_image(
                 client,
@@ -516,206 +868,199 @@ def run_video_agent(
                 design_images.append(image)
 
             except Exception as exc:
-                print(
-                    f"Gagal membaca gambar desain "
-                    f"{image_path}: {exc}"
+                logger.warning(
+                    "Asset gambar tidak valid: %s",
+                    exc,
                 )
 
-        # Foto produk menjadi fallback visual jika tidak ada desain.
-        if not design_images and product_image_bytes:
-            try:
-                product_image = Image.open(
-                    io.BytesIO(product_image_bytes)
-                ).convert("RGB")
+        # Jika tidak ada design asset, buat video
+        # dengan visual lokal. Video tetap bisa dibuat.
+        if not design_images:
+            logger.info(
+                "Tidak ada design asset. Menggunakan visual lokal."
+            )
 
-                design_images.append(product_image)
+        # ---------------------------------------------
+        # 5. Determine video duration
+        # ---------------------------------------------
 
-            except Exception as exc:
-                print(
-                    f"Gagal membaca foto produk: {exc}"
-                )
-
-        # --------------------------------------------------
-        # 3. Buat storyboard dengan Gemini
-        # --------------------------------------------------
-
-        visual_ref_note = (
-            "Foto produk asli dilampirkan sebagai referensi visual. "
-            "Gunakan hanya detail yang benar-benar terlihat. "
-            "Jangan mengarang spesifikasi."
-            if product_image_bytes
-            else
-            "Gunakan hasil Design Agent dan fakta Research sebagai "
-            "referensi visual. Jangan mengarang spesifikasi."
+        requested_duration = (
+            video_brief.get("recommended_duration_seconds")
         )
 
+        duration = _clamp_duration(
+            requested_duration
+        )
+
+        # ---------------------------------------------
+        # 6. Build local fallback storyboard
+        # ---------------------------------------------
+
+        fallback_storyboard = _build_local_storyboard(
+            video_brief=video_brief,
+            research_data=research_data,
+            copywriter_data=copywriter_data,
+            product=product,
+            duration=duration,
+        )
+
+        # ---------------------------------------------
+        # 7. Try Gemini free tier
+        # ---------------------------------------------
+
+        storyboard = fallback_storyboard
+
         prompt = f"""
-Kamu adalah Video Agent untuk sistem Shopee Affiliate Content Assistant.
+Buat storyboard video affiliate vertikal 9:16.
+
+DURASI WAJIB: {duration} detik.
+Jumlah scene: 5.
+Total durasi semua scene harus tepat {duration} detik.
+
+DATA PRODUK:
+{json.dumps(product, ensure_ascii=False, default=str)}
+
+VIDEO BRIEF DARI CONTENT ANALYZE:
+{json.dumps(video_brief, ensure_ascii=False, default=str)}
 
 HASIL RESEARCH:
-{json.dumps(agent_results["research"], ensure_ascii=False, default=str)}
+{json.dumps(research_data, ensure_ascii=False, default=str)}
 
 HASIL COPYWRITER:
-{json.dumps(agent_results["copywriter"], ensure_ascii=False, default=str)}
+{json.dumps(copywriter_data, ensure_ascii=False, default=str)}
 
-HASIL DESIGN:
-{json.dumps(agent_results["design"], ensure_ascii=False, default=str)}
+DESIGN BRIEF:
+{json.dumps(design_data, ensure_ascii=False, default=str)}
 
-REFERENSI GAMBAR:
-- Foto produk: {product_image_url or "(belum tersedia)"}
-- Aset desain: {json.dumps(design_assets, ensure_ascii=False, default=str)}
-- Catatan visual: {visual_ref_note}
-
-KONTEKS REVISI QUALITY AGENT:
+REVISION CONTEXT:
 {json.dumps(revision_context or {}, ensure_ascii=False, default=str)}
 
-Buat satu storyboard video promosi vertikal 9:16 berdurasi TEPAT 30 detik.
+ATURAN:
+- Ikuti hook_3s dari video brief.
+- Ikuti scene_sequence dari video brief.
+- Gunakan visual_direction.
+- Akhiri dengan soft_cta.
+- Jangan mengarang spesifikasi, harga, bahan, fitur, atau klaim produk.
+- Gaya bahasa Indonesia natural dan soft-selling.
+- Setiap scene memiliki title, visual, narration, subtitle.
+- Buat tepat 5 scene.
+- Jangan menambahkan informasi yang tidak ada di sumber.
 
-Ketentuan scene:
-- Buat tepat 5 atau 6 scene.
-- Total seluruh duration_seconds wajib tepat 30.
-- Scene pertama: hook penasaran atau masalah relatable.
-- Scene berikutnya: storytelling ringan dan visual produk.
-- Scene terakhir: soft CTA untuk mengecek detail produk.
-- Gunakan bahasa Indonesia yang natural.
-- Ikuti persona pria dari Copywriter.
-- Gunakan "istriku" untuk produk wanita dewasa.
-- Gunakan "anakku" untuk produk anak perempuan.
-- Gunakan "saya" untuk produk pria atau unisex.
-- Gunakan fakta yang tersedia saja.
-- Jangan mengarang harga, diskon, spesifikasi, atau testimoni.
-- Setiap scene harus dapat dibuat dengan gambar, teks, dan transisi lokal.
-- Isi text_overlay secara singkat dan mudah dibaca.
-- Isi voiceover_or_subtitle dengan kalimat natural.
-- Jika ada revisi Quality Agent, perbaiki bagian yang diminta.
-- Pertahankan konsistensi dengan Research, Copywriter, dan Design.
-
-Format JSON:
-
+Kembalikan JSON dengan struktur:
 {{
-  "video_title": "",
-  "duration_seconds": 30,
+  "video_title": "judul video",
+  "duration_seconds": {duration},
   "aspect_ratio": "9:16",
-  "hook_opening": "",
   "scenes": [
     {{
-      "scene_number": 1,
-      "duration_seconds": 5,
-      "visual_description": "",
-      "text_overlay": "",
-      "voiceover_or_subtitle": "",
-      "transition": ""
+      "title": "judul scene",
+      "visual": "deskripsi visual",
+      "narration": "narasi",
+      "subtitle": "teks layar"
     }}
   ],
-  "background_music": {{
-    "required": false,
-    "note": "Gunakan audio yang memiliki izin penggunaan."
-  }},
-  "closing_cta": ""
+  "closing_cta": "CTA"
 }}
 """
 
-        system_instruction = """
-Kamu adalah video producer profesional.
+        try:
+            generated = generate_json(
+                prompt,
+                system_instruction=(
+                    "Kamu adalah video content planner. "
+                    "Buat storyboard berdasarkan data yang diberikan. "
+                    "Jangan mengarang fakta produk."
+                ),
+            )
 
-Buat storyboard yang realistis untuk diproduksi
-dengan FFmpeg dan template lokal.
+            validated = _validate_storyboard(
+                generated,
+                fallback_storyboard,
+                duration,
+            )
 
-Jangan mengarang informasi produk.
+            if validated.get("storyboard_source") == "gemini":
+                storyboard = validated
+            else:
+                logger.warning(
+                    "Output Gemini tidak valid. Menggunakan storyboard lokal."
+                )
 
-Jumlah scene harus 5 sampai 6.
-Total durasi seluruh scene harus tepat 30 detik.
+        except Exception as exc:
+            logger.warning(
+                "Gemini storyboard gagal, menggunakan fallback lokal: %s",
+                exc,
+            )
 
-Keluarkan JSON valid tanpa markdown.
-"""
-
-        video_data = generate_json(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            image_bytes=product_image_bytes,
-        )
-
-        video_data = _validate_storyboard(video_data)
-
-        # --------------------------------------------------
-        # 4. Render MP4
-        # --------------------------------------------------
+        # ---------------------------------------------
+        # 8. Render MP4 locally
+        # ---------------------------------------------
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            local_video_path = str(
-                Path(temp_dir) / f"video_{run_id}.mp4"
+            output_path = Path(temp_dir) / "affiliate_video.mp4"
+
+            render_metadata = _render_video(
+                output_path,
+                storyboard,
+                design_images,
             )
 
-            _render_video(
-                output_path=local_video_path,
-                video_data=video_data,
-                design_images=design_images,
+            upload_metadata = _upload_video(
+                client,
+                run_id,
+                output_path,
             )
 
-            # --------------------------------------------------
-            # 5. Upload MP4 ke Supabase
-            # --------------------------------------------------
+        # ---------------------------------------------
+        # 9. Save output data
+        # ---------------------------------------------
 
-            video_storage_path = _upload_video(
-                client=client,
-                run_id=run_id,
-                local_path=local_video_path,
-            )
-
-            video_file_size = os.path.getsize(
-                local_video_path
-            )
-
-        # --------------------------------------------------
-        # 6. Simpan metadata hasil Video Agent
-        # --------------------------------------------------
-
-        video_data["reference_image_url"] = product_image_url
-
-        video_data["reference_design_assets"] = [
-            {
-                "asset_id": asset.get("id"),
-                "platform": asset.get("platform"),
-                "image_path": asset.get("image_path"),
-            }
-            for asset in design_assets
-        ]
-
-        video_data["video_rendered"] = True
-        video_data["video_storage_bucket"] = BUCKET_NAME
-        video_data["video_path"] = video_storage_path
-        video_data["video_mime_type"] = "video/mp4"
-        video_data["video_file_size_bytes"] = video_file_size
-        video_data["video_width"] = VIDEO_WIDTH
-        video_data["video_height"] = VIDEO_HEIGHT
-        video_data["video_fps"] = VIDEO_FPS
+        video_output = {
+            **storyboard,
+            **render_metadata,
+            **upload_metadata,
+            "video_rendered": True,
+            "video_platforms": (
+                content_data.get("production_requirements", {})
+                .get("video_platforms", [])
+                if isinstance(
+                    content_data.get("production_requirements"),
+                    dict,
+                )
+                else []
+            ),
+            "product_id": str(product_id),
+            "design_asset_count": len(design_images),
+            "video_engine": "imageio-ffmpeg",
+            "video_generation_mode": "local_render",
+        }
 
         mark_task_done(
             client,
             video_task_id,
-            video_data,
+            video_output,
         )
 
         return {
             "agent_name": "video",
             "status": "done",
-            "output_data": video_data,
+            "output_data": video_output,
         }
 
     except Exception as exc:
-        try:
-            mark_task_failed(
-                client,
-                run_id,
-                "video",
-                str(exc),
-                task_id=video_task_id,
-            )
-        except Exception as task_error:
-            print(
-                f"Gagal memperbarui status Video Agent: {task_error}"
-            )
+        logger.exception(
+            "Video Agent gagal untuk run_id=%s",
+            run_id,
+        )
+
+        mark_task_failed(
+            client,
+            run_id,
+            "video",
+            str(exc),
+            task_id=video_task_id,
+        )
 
         raise RuntimeError(
-            f"Video Agent gagal: {str(exc)}"
+            f"Video Agent gagal: {exc}"
         ) from exc
