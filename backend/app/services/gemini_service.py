@@ -1,9 +1,9 @@
-
 import base64
 import binascii
 import io
 import json
 import os
+import random
 import re
 import time
 
@@ -55,9 +55,6 @@ def get_gemini_model() -> str:
 def get_gemini_fallback_models() -> list[str]:
     """
     Mengambil daftar model alternatif dari environment.
-
-    Default menggunakan Gemini Flash alternatif.
-    Daftar dapat diubah melalui GEMINI_FALLBACK_MODELS.
     """
 
     configured = os.getenv(
@@ -73,7 +70,6 @@ def get_gemini_fallback_models() -> list[str]:
         if item.strip()
     ]
 
-    # Hilangkan duplikasi dan model utama.
     return list(dict.fromkeys(
         model
         for model in models
@@ -137,6 +133,8 @@ def _is_retryable_gemini_error(
         "temporarily",
         "connection reset",
         "connection error",
+        "server disconnected",
+        "network error",
     )
 
     return any(
@@ -762,14 +760,15 @@ def generate_text(
     image_mime_type: str = "image/jpeg",
 ) -> str:
     """
-    Gemini Text Generation dengan fallback model.
+    Gemini Text Generation dengan retry dan model fallback.
 
     Urutan:
-    1. Model utama dari GEMINI_MODEL.
-    2. Model alternatif dari GEMINI_FALLBACK_MODELS.
-    3. Maksimal dua percobaan per model jika error sementara.
+    1. Model utama.
+    2. Retry dengan exponential backoff.
+    3. Model alternatif.
+    4. Error jika semua model gagal.
 
-    Mendukung text, JSON, dan image + text.
+    Maksimal dua percobaan per model.
     """
 
     api_key = os.getenv("GEMINI_API_KEY")
@@ -830,17 +829,17 @@ def generate_text(
     client = _get_gemini_client(api_key)
 
     errors = []
+    max_attempts = 2
 
     for model_index, model in enumerate(models):
 
-        # Dua percobaan per model.
-        for attempt in range(2):
+        for attempt in range(max_attempts):
 
             try:
                 print(
                     "Gemini Text Generation: "
                     f"model={model}, "
-                    f"attempt={attempt + 1}/2"
+                    f"attempt={attempt + 1}/{max_attempts}"
                 )
 
                 response = client.models.generate_content(
@@ -879,7 +878,7 @@ def generate_text(
                 print(
                     "Gemini model gagal: "
                     f"{model}, "
-                    f"attempt={attempt + 1}/2, "
+                    f"attempt={attempt + 1}/{max_attempts}, "
                     f"error={error_message[:250]}"
                 )
 
@@ -890,15 +889,32 @@ def generate_text(
                         f"pada model {model}: {error_message}"
                     ) from exc
 
-                # Jeda sebelum retry model yang sama.
-                if attempt == 0:
-                    time.sleep(2)
+                # Exponential backoff dengan jitter.
+                if attempt < max_attempts - 1:
 
-        # Pindah ke model alternatif.
+                    delay = (
+                        2 ** (attempt + 1)
+                    ) + random.uniform(0.2, 1.0)
+
+                    print(
+                        "Gemini retry menunggu "
+                        f"{delay:.1f} detik."
+                    )
+
+                    time.sleep(delay)
+
+        # Beri jeda sebelum berpindah model.
         if model_index < len(models) - 1:
+
+            next_model = models[model_index + 1]
+
             print(
-                "Mencoba model Gemini alternatif: "
-                f"{models[model_index + 1]}"
+                "Model sebelumnya gagal. "
+                f"Beralih ke model alternatif: {next_model}"
+            )
+
+            time.sleep(
+                random.uniform(1.0, 2.0)
             )
 
     error_summary = "\n".join(errors)
@@ -972,9 +988,6 @@ def generate_image(
     - Gemini Image Gen dinonaktifkan.
     - Gemini tidak menghasilkan data gambar valid.
     - Gemini masih dalam cooldown.
-
-    Mengembalikan bytes gambar jika berhasil,
-    atau None jika semua provider gagal.
     """
 
     global _IMAGE_GEN_QUOTA_DISABLED_UNTIL

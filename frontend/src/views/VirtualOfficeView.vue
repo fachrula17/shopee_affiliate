@@ -1,4 +1,4 @@
-
+```vue
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -98,6 +98,7 @@ const totalTasksCount = computed(() => currentTasks.value.length)
 
 const progressPercent = computed(() => {
   if (!totalTasksCount.value) return 0
+
   return Math.min(100, Math.round(
     (completedTasksCount.value / totalTasksCount.value) * 100
   ))
@@ -109,9 +110,54 @@ const activeWorkerTask = computed(() =>
 
 const selectedTask = computed(() => {
   if (selectedAgent.value === 'manager') return null
+
   return currentTasks.value.find(
     task => task.agent_name === selectedAgent.value
   ) || null
+})
+
+/*
+|--------------------------------------------------------------------------
+| CONTENT ANALYZE OUTPUT NORMALIZER
+|--------------------------------------------------------------------------
+| Menangani output_data dalam bentuk:
+| 1. Object JSON langsung.
+| 2. String JSON.
+| 3. Object yang membungkus output_data.
+| 4. String JSON yang membungkus output_data.
+*/
+
+const contentAnalyzeOutput = computed(() => {
+  return parseOutputData(selectedTask.value?.output_data)
+})
+
+const platformStrategies = computed(() => {
+  const output = contentAnalyzeOutput.value
+
+  if (
+    !output ||
+    !output.platform_strategy ||
+    typeof output.platform_strategy !== 'object' ||
+    Array.isArray(output.platform_strategy)
+  ) {
+    return null
+  }
+
+  return output.platform_strategy
+})
+
+const productionRequirements = computed(() => {
+  const output = contentAnalyzeOutput.value
+
+  if (
+    !output ||
+    !output.production_requirements ||
+    typeof output.production_requirements !== 'object'
+  ) {
+    return {}
+  }
+
+  return output.production_requirements
 })
 
 const liveActivityText = computed(() => {
@@ -475,6 +521,68 @@ function displayValue(value) {
   return String(value)
 }
 
+/*
+|--------------------------------------------------------------------------
+| PARSE OUTPUT DATA
+|--------------------------------------------------------------------------
+*/
+
+function parseOutputData(value) {
+  if (!value) return {}
+
+  let result = value
+
+  // Parse jika output_data berupa string JSON.
+  if (typeof result === 'string') {
+    try {
+      result = JSON.parse(result)
+    } catch {
+      return {}
+    }
+  }
+
+  if (
+    !result ||
+    typeof result !== 'object' ||
+    Array.isArray(result)
+  ) {
+    return {}
+  }
+
+  // Buka wrapper output_data jika API mengembalikan
+  // object yang membungkus hasil agent.
+  for (let i = 0; i < 3; i++) {
+    if (
+      result.platform_strategy &&
+      typeof result.platform_strategy === 'object'
+    ) {
+      return result
+    }
+
+    if (typeof result.output_data === 'string') {
+      try {
+        result = JSON.parse(result.output_data)
+        continue
+      } catch {
+        break
+      }
+    }
+
+    if (
+      result.output_data &&
+      typeof result.output_data === 'object' &&
+      !Array.isArray(result.output_data)
+    ) {
+      result = result.output_data
+      continue
+    }
+
+    break
+  }
+
+  return result
+}
+
 watch(selectedRunId, async newId => {
   if (newId) {
     await loadRunDetail(newId)
@@ -762,26 +870,21 @@ onBeforeUnmount(() => {
 
               <!-- Content Analyze preview -->
               <section
-                v-if="
-                  selectedAgent === 'content_analyze' &&
-                  selectedTask.output_data
-                "
+                v-if="selectedAgent === 'content_analyze'"
                 class="strategy-previews"
               >
                 <h3>Strategi Konten per Platform</h3>
 
-                <template
-                  v-if="selectedTask.output_data.platform_strategy"
-                >
+                <template v-if="platformStrategies">
                   <div
-                    v-for="(strategy, platform) in selectedTask.output_data.platform_strategy"
+                    v-for="(strategy, platform) in platformStrategies"
                     :key="platform"
                     class="copy-box"
                   >
                     <strong>{{ String(platform).toUpperCase() }}</strong>
 
                     <div class="kv-row">
-                      <span>Format</span>
+                      <span>Format Konten</span>
                       <strong>
                         {{
                           displayValue(
@@ -793,24 +896,142 @@ onBeforeUnmount(() => {
                       </strong>
                     </div>
 
-                    <p v-if="strategy?.strategy">
-                      {{ strategy.strategy }}
-                    </p>
+                    <div class="kv-row">
+                      <span>Target Audiens</span>
+                      <span>
+                        {{
+                          displayValue(
+                            strategy?.target_audience ??
+                            strategy?.audience
+                          )
+                        }}
+                      </span>
+                    </div>
 
-                    <p v-else-if="strategy?.reason">
-                      {{ strategy.reason }}
-                    </p>
+                    <div class="kv-row">
+                      <span>Angle Konten</span>
+                      <span>
+                        {{
+                          displayValue(
+                            strategy?.content_angle ??
+                            strategy?.angle
+                          )
+                        }}
+                      </span>
+                    </div>
 
-                    <p v-else-if="strategy?.rationale">
-                      {{ strategy.rationale }}
-                    </p>
+                    <div class="kv-row">
+                      <span>Perlu Desain</span>
+                      <strong>
+                        {{ strategy?.design_required ? 'Ya' : 'Tidak' }}
+                      </strong>
+                    </div>
+
+                    <div class="kv-row">
+                      <span>Perlu Video</span>
+                      <strong>
+                        {{ strategy?.video_required ? 'Ya' : 'Tidak' }}
+                      </strong>
+                    </div>
+
+                    <div
+                      v-if="strategy?.slide_count"
+                      class="kv-row"
+                    >
+                      <span>Jumlah Slide</span>
+                      <strong>{{ strategy.slide_count }}</strong>
+                    </div>
+
+                    <div
+                      v-if="strategy?.hook"
+                      class="strategy-field"
+                    >
+                      <span>Hook</span>
+                      <p>{{ strategy.hook }}</p>
+                    </div>
+
+                    <div
+                      v-if="strategy?.story"
+                      class="strategy-field"
+                    >
+                      <span>Alur Cerita</span>
+                      <p>{{ strategy.story }}</p>
+                    </div>
+
+                    <div
+                      v-if="strategy?.visual_direction"
+                    class="strategy-field"
+                    >
+                      <span>Arah Visual</span>
+                      <p>{{ strategy.visual_direction }}</p>
+                    </div>
+
+                    <div
+                      v-if="strategy?.strategy"
+                      class="strategy-field"
+                    >
+                      <span>Strategi</span>
+                      <p>{{ strategy.strategy }}</p>
+                    </div>
+
+                    <div
+                      v-if="strategy?.reason || strategy?.rationale"
+                      class="strategy-field"
+                    >
+                      <span>Alasan Pemilihan Format</span>
+                      <p>{{ strategy.reason || strategy.rationale }}</p>
+                    </div>
+                  </div>
+
+                  <div class="copy-box production-box">
+                    <strong>PRODUCTION REQUIREMENTS</strong>
+
+                    <div class="strategy-field">
+                      <span>Platform yang Membutuhkan Desain</span>
+                      <p>
+                        {{
+                          displayValue(
+                            productionRequirements.design_platforms
+                          )
+                        }}
+                      </p>
+                    </div>
+
+                    <div class="strategy-field">
+                      <span>Platform yang Membutuhkan Video</span>
+                      <p>
+                        {{
+                          displayValue(
+                            productionRequirements.video_platforms
+                          )
+                        }}
+                      </p>
+                    </div>
+
+                    <div class="strategy-field">
+                      <span>Platform Text Only</span>
+                      <p>
+                        {{
+                          displayValue(
+                            productionRequirements.text_only_platforms
+                          )
+                        }}
+                      </p>
+                    </div>
                   </div>
                 </template>
 
                 <div v-else class="empty-inspector">
-                  Output belum memiliki field
-                  <code>platform_strategy</code>.
-                  Periksa Raw Output JSON untuk melihat struktur hasil agent.
+                  <strong>platform_strategy belum ditemukan.</strong>
+                  <p>
+                    Data output berhasil dibaca, tetapi field
+                    <code>platform_strategy</code> tidak ditemukan pada
+                    struktur output yang diterima frontend.
+                  </p>
+                  <p>
+                    Buka Raw Output JSON di bawah untuk memeriksa struktur
+                    data dari backend.
+                  </p>
                 </div>
               </section>
 
@@ -1239,6 +1460,11 @@ h3 {
   font-size: 13px;
 }
 
+.empty-inspector p {
+  margin: 8px 0 0;
+  line-height: 1.6;
+}
+
 .kv-row {
   display: flex;
   justify-content: space-between;
@@ -1374,6 +1600,29 @@ h3 {
   color: #93c5fd;
 }
 
+.strategy-field {
+  margin-top: 10px;
+}
+
+.strategy-field > span {
+  display: block;
+  color: #93c5fd;
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.strategy-field p {
+  margin: 4px 0 0;
+  color: #e2e8f0;
+  white-space: pre-line;
+  line-height: 1.6;
+}
+
+.production-box {
+  border: 1px solid #334155;
+}
+
 .raw-json {
   margin-top: 14px;
   font-size: 12px;
@@ -1421,3 +1670,4 @@ h3 {
   }
 }
 </style>
+```
