@@ -5,7 +5,6 @@ import html
 from datetime import datetime, timezone
 from urllib.parse import quote_plus
 from xml.etree import ElementTree
-
 from uuid import UUID
 
 import httpx
@@ -27,12 +26,30 @@ SUPPORTED_PLATFORMS = [
     "facebook",
 ]
 
+# Carousel sengaja tidak disertakan karena sistem
+# image_assets saat ini hanya menyediakan satu gambar
+# untuk setiap platform.
 ALLOWED_FORMATS = {
     "text",
     "image",
-    "carousel",
     "video",
     "video_design",
+}
+
+PLATFORM_ALLOWED_FORMATS = {
+    "threads": {"text", "image"},
+    "instagram": {"image", "video_design"},
+    "instagram_story": {"image", "video_design"},
+    "instagram_reels": {"video", "video_design"},
+    "facebook": {"image", "video", "video_design"},
+}
+
+DEFAULT_PLATFORM_FORMATS = {
+    "threads": "text",
+    "instagram": "image",
+    "instagram_story": "image",
+    "instagram_reels": "video",
+    "facebook": "image",
 }
 
 TREND_TIMEOUT = 12.0
@@ -92,15 +109,20 @@ def _normalize_platform_strategy(data: dict) -> dict:
             )
 
         content_format = str(
-            plan.get("content_format") or "text"
+            plan.get("content_format")
+            or DEFAULT_PLATFORM_FORMATS[platform]
         ).strip().lower()
 
-        if content_format not in ALLOWED_FORMATS:
-            content_format = "text"
+        # Tolak format yang tidak dikenal atau tidak sesuai
+        # dengan kemampuan platform.
+        if (
+            content_format not in ALLOWED_FORMATS
+            or content_format not in PLATFORM_ALLOWED_FORMATS[platform]
+        ):
+            content_format = DEFAULT_PLATFORM_FORMATS[platform]
 
         design_required = content_format in {
             "image",
-            "carousel",
             "video_design",
         }
 
@@ -108,16 +130,6 @@ def _normalize_platform_strategy(data: dict) -> dict:
             "video",
             "video_design",
         }
-
-        try:
-            slide_count = int(plan.get("slide_count") or 0)
-        except (TypeError, ValueError):
-            slide_count = 0
-
-        if content_format != "carousel":
-            slide_count = 0
-
-        slide_count = max(0, min(slide_count, 10))
 
         normalized[platform] = {
             "content_format": content_format,
@@ -135,7 +147,10 @@ def _normalize_platform_strategy(data: dict) -> dict:
             ).strip(),
             "design_required": design_required,
             "video_required": video_required,
-            "slide_count": slide_count,
+
+            # Satu platform hanya menghasilkan satu aset gambar.
+            "slide_count": 0,
+
             "visual_direction": str(
                 plan.get("visual_direction") or ""
             ).strip(),
@@ -211,7 +226,6 @@ def _collect_product_keywords(
         }:
             keywords.append(cleaned)
 
-    # Ambil keyword tambahan dari bagian riset yang tersedia.
     for field in [
         "keywords",
         "related_keywords",
@@ -347,13 +361,9 @@ def _fetch_google_news(
     """
 
     if market == "Indonesia":
-        params = (
-            "hl=id&gl=ID&ceid=ID:id"
-        )
+        params = "hl=id&gl=ID&ceid=ID:id"
     else:
-        params = (
-            "hl=en-US&gl=US&ceid=US:en"
-        )
+        params = "hl=en-US&gl=US&ceid=US:en"
 
     query = quote_plus(keyword)
 
@@ -425,7 +435,6 @@ def collect_trend_data(
             follow_redirects=True,
         ) as client:
 
-            # Google Trends Indonesia.
             indonesia_trends.extend(
                 _fetch_google_trends(
                     client,
@@ -434,7 +443,6 @@ def collect_trend_data(
                 )
             )
 
-            # Google Trends pasar internasional.
             global_trends.extend(
                 _fetch_google_trends(
                     client,
@@ -443,7 +451,6 @@ def collect_trend_data(
                 )
             )
 
-            # Google News berdasarkan kata kunci produk.
             for keyword in keywords[:3]:
                 indonesia_trends.extend(
                     _fetch_google_news(
@@ -914,34 +921,64 @@ PLATFORM:
 4. Instagram Reels
 5. Facebook
 
-FORMAT:
+FORMAT YANG DIDUKUNG SISTEM:
 
 - text
 - image
-- carousel
 - video
 - video_design
 
-PILIHAN FORMAT:
+DILARANG MEMILIH FORMAT carousel.
+
+Sistem saat ini hanya menyediakan satu image_asset
+untuk setiap platform. Jangan membuat strategi yang
+membutuhkan beberapa gambar dalam satu platform.
+
+KOMPATIBILITAS FORMAT:
 
 Threads:
-Utamakan storytelling percakapan yang natural.
+- text
+- image
 
 Instagram Feed:
-Pilih image, carousel, atau video_design.
+- image
+- video_design
 
 Instagram Story:
-Pilih image atau video_design.
+- image
+- video_design
 
 Instagram Reels:
-Pilih video atau video_design.
+- video
+- video_design
 
 Facebook:
-Bebas memilih format yang paling sesuai.
+- image
+- video
+- video_design
 
-Jangan memilih video jika tidak diperlukan.
-Jangan memilih carousel hanya untuk memperbanyak slide.
-Jangan memaksakan desain jika teks sudah cukup.
+PANDUAN PEMILIHAN:
+
+- Utamakan format paling sederhana yang efektif.
+- Jangan memilih video jika gambar atau teks sudah cukup.
+- Jangan memilih video_design hanya untuk menambahkan
+  animasi yang tidak diperlukan.
+- Pilih image jika produk lebih efektif ditampilkan
+  melalui satu visual.
+- Pilih text untuk Threads jika storytelling lebih
+  efektif tanpa visual.
+- Pilih video jika membutuhkan rangkaian adegan bergerak.
+- Pilih video_design jika video membutuhkan visual
+  produk dan desain pendukung.
+
+PENTING:
+
+- Satu platform hanya boleh memiliki satu format.
+- Jangan membuat carousel.
+- Jangan membuat kebutuhan multiple slides.
+- slide_count harus selalu 0.
+- Jangan memaksakan desain jika teks sudah cukup.
+- Jangan memaksakan video jika tidak diperlukan.
 
 ==================================================
 E. STRATEGI THREADS
@@ -982,8 +1019,11 @@ Jika membutuhkan desain, berikan:
 - konsep desain,
 - mood,
 - komposisi,
-- jumlah slide,
 - pesan utama visual.
+
+Sistem saat ini hanya menghasilkan satu gambar
+untuk setiap platform. Buat konsep satu gambar utuh,
+bukan rangkaian slide carousel.
 
 ==================================================
 H. STRATEGI VIDEO
@@ -1042,12 +1082,12 @@ Gunakan struktur:
       "reason": ""
     }},
     "instagram": {{
-      "content_format": "carousel",
+      "content_format": "image",
       "content_angle": "",
       "target_audience": "",
       "hook_direction": "",
       "story_structure": "",
-      "slide_count": 5,
+      "slide_count": 0,
       "visual_direction": "",
       "reason": ""
     }},
@@ -1109,9 +1149,15 @@ Gunakan struktur:
 PENTING:
 
 - Semua platform harus memiliki strategi sendiri.
-- content_format harus salah satu dari:
-  text, image, carousel, video, video_design.
-- Jika bukan carousel, slide_count harus 0.
+- content_format hanya boleh:
+  text, image, video, video_design.
+- DILARANG menggunakan carousel.
+- slide_count harus selalu 0.
+- Threads hanya boleh text atau image.
+- Instagram Feed hanya boleh image atau video_design.
+- Instagram Story hanya boleh image atau video_design.
+- Instagram Reels hanya boleh video atau video_design.
+- Facebook hanya boleh image, video, atau video_design.
 - Jangan mengisi brief video sebagai kewajiban jika
   tidak ada platform yang membutuhkan video.
 - Durasi video harus 15 sampai 20 detik.
@@ -1135,6 +1181,11 @@ Bedakan fakta, indikasi, dan rekomendasi kreatif.
 Analisis pasar Indonesia dan internasional secara terpisah.
 
 Tentukan strategi setiap platform secara independen.
+
+Gunakan hanya format yang didukung:
+text, image, video, video_design.
+
+Jangan pernah memilih carousel.
 
 Output hanya JSON valid tanpa Markdown.
 """
