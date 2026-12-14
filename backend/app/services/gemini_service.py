@@ -59,7 +59,7 @@ def get_gemini_fallback_models() -> list[str]:
 
     configured = os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
     )
 
     primary = get_gemini_model()
