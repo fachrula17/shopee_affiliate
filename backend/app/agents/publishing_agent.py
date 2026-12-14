@@ -176,6 +176,12 @@ def _get_required_platforms(strategy: dict) -> dict:
                 f"Format carousel untuk {platform} belum didukung."
             )
 
+        if platform in result:
+            raise RuntimeError(
+                f"Platform {platform} muncul lebih dari sekali "
+                "dalam platform_strategy."
+            )
+
         result[platform] = {
             **config,
             "content_format": content_format,
@@ -360,16 +366,7 @@ def _get_content_caption(
 
 def _get_threads_comments(content: dict) -> list[dict]:
     """
-    Mengambil lima komentar hasil Copywriter.
-
-    Format penyimpanan:
-    [
-        {"sequence": 1, "text": "..."},
-        {"sequence": 2, "text": "..."},
-        {"sequence": 3, "text": "..."},
-        {"sequence": 4, "text": "..."},
-        {"sequence": 5, "text": "..."}
-    ]
+    Mengambil dan menormalisasi tepat lima komentar Copywriter.
     """
 
     raw_comments = content.get("comments")
@@ -387,10 +384,7 @@ def _get_threads_comments(content: dict) -> list[dict]:
 
     comments = []
 
-    for index, item in enumerate(
-        raw_comments,
-        start=1,
-    ):
+    for index, item in enumerate(raw_comments, start=1):
         if isinstance(item, dict):
             text = str(
                 item.get("text")
@@ -411,6 +405,52 @@ def _get_threads_comments(content: dict) -> list[dict]:
         })
 
     return comments
+
+
+def _validate_stored_threads_comments(value) -> list[dict]:
+    """
+    Memvalidasi komentar yang sudah tersimpan di database.
+    Tidak menganggap lima item otomatis valid.
+    """
+
+    if not isinstance(value, list) or len(value) != 5:
+        raise RuntimeError(
+            "Job Threads harus memiliki tepat lima komentar."
+        )
+
+    normalized = []
+
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise RuntimeError(
+                f"Format komentar Threads nomor {index} tidak valid."
+            )
+
+        text = str(
+            item.get("text")
+            or item.get("content")
+            or ""
+        ).strip()
+
+        if not text:
+            raise RuntimeError(
+                f"Komentar Threads nomor {index} kosong."
+            )
+
+        normalized.append({
+            "sequence": index,
+            "text": text,
+        })
+
+    return normalized
+
+
+def _has_valid_threads_comments(value) -> bool:
+    try:
+        _validate_stored_threads_comments(value)
+        return True
+    except RuntimeError:
+        return False
 
 
 # ============================================================
@@ -468,6 +508,12 @@ def _existing_job_map(
         platform = job.get("platform")
 
         if platform:
+            if platform in result:
+                raise RuntimeError(
+                    f"Ditemukan lebih dari satu publishing job "
+                    f"untuk platform {platform}."
+                )
+
             result[platform] = job
 
     return result
@@ -485,8 +531,6 @@ def _build_publishing_job(
 
     content_format = config.get("content_format")
 
-    # Semua kolom JSONB wajib memiliki nilai.
-    # Jangan mengirim None untuk kolom NOT NULL.
     base_job = {
         "run_id": str(run_id),
         "platform": platform,
@@ -498,13 +542,9 @@ def _build_publishing_job(
     }
 
     if platform == "threads":
-        comments = thread_comments or []
-
-        if len(comments) != 5:
-            raise RuntimeError(
-                "Threads harus memiliki lima komentar sebelum "
-                "publishing job dibuat."
-            )
+        comments = _validate_stored_threads_comments(
+            thread_comments
+        )
 
         base_job["thread_comments"] = comments
 
@@ -575,42 +615,83 @@ def _build_publishing_job(
     )
 
 
+def _is_threads_job_safe_to_repair(existing_job: dict) -> bool:
+    """
+    Hanya memperbaiki job yang belum mulai dipublikasikan.
+    """
+
+    if existing_job.get("platform") != "threads":
+        return False
+
+    if existing_job.get("platform_post_id"):
+        return False
+
+    status = str(
+        existing_job.get("status") or ""
+    ).strip().lower()
+
+    if status not in (
+        "pending_approval",
+        "approved",
+    ):
+        return False
+
+    publish_state = _as_dict(
+        existing_job.get("thread_publish_state"),
+        "thread_publish_state",
+    )
+
+    # Jangan mengubah job yang sudah mencatat proses publikasi.
+    if publish_state.get("main_publish_started"):
+        return False
+
+    if publish_state.get("main_post_id"):
+        return False
+
+    if publish_state.get("main_published"):
+        return False
+
+    if publish_state.get("published"):
+        return False
+
+    reply_ids = _as_list(
+        existing_job.get("thread_reply_ids")
+    )
+
+    if any(reply_ids):
+        return False
+
+    return True
+
+
 def _update_legacy_threads_job(
     client,
     existing_job: dict,
     desired_job: dict,
 ) -> dict:
     """
-    Mengisi komentar pada job Threads lama yang belum memiliki komentar.
-
-    Tidak mengubah job yang sudah mulai dipublikasikan.
+    Memperbaiki komentar job Threads lama yang belum mulai dipublikasikan.
+    Status approval tetap dipertahankan.
     """
 
     if existing_job.get("platform") != "threads":
         return existing_job
 
-    existing_comments = _as_list(
+    if _has_valid_threads_comments(
         existing_job.get("thread_comments")
-    )
-
-    if len(existing_comments) == 5:
-        return existing_job
-
-    if existing_job.get("platform_post_id"):
-        return existing_job
-
-    if existing_job.get("status") not in (
-        "pending_approval",
-        "approved",
     ):
         return existing_job
 
-    comments = desired_job.get("thread_comments") or []
-
-    if len(comments) != 5:
+    if not _is_threads_job_safe_to_repair(existing_job):
         raise RuntimeError(
-            "Job Threads lama belum memiliki lima komentar yang valid."
+            "Job Threads memiliki komentar tidak valid, tetapi "
+            "tidak aman diperbaiki karena publikasi mungkin sudah dimulai. "
+            f"Job ID: {existing_job.get('id')}."
         )
+
+    comments = _validate_stored_threads_comments(
+        desired_job.get("thread_comments")
+    )
 
     update_data = {
         "thread_comments": comments,
@@ -631,11 +712,61 @@ def _update_legacy_threads_job(
     )
 
     if response.data:
-        return response.data[0]
+        updated_job = response.data[0]
+
+        if not _has_valid_threads_comments(
+            updated_job.get("thread_comments")
+        ):
+            raise RuntimeError(
+                "Update komentar Threads berhasil dipanggil, "
+                "tetapi hasil database belum memiliki lima komentar. "
+                f"Job ID: {existing_job.get('id')}."
+            )
+
+        return updated_job
 
     raise RuntimeError(
         "Gagal memperbarui komentar pada publishing job Threads lama."
     )
+
+
+def _verify_and_repair_final_jobs(
+    client,
+    final_jobs: dict[str, dict],
+    desired_jobs: dict[str, dict],
+) -> dict[str, dict]:
+    """
+    Verifikasi ulang data dari database setelah insert/update.
+    Memperbaiki job Threads yang masih kosong jika aman.
+    """
+
+    for platform, desired_job in desired_jobs.items():
+        job = final_jobs.get(platform)
+
+        if not job:
+            raise RuntimeError(
+                f"Publishing job {platform} tidak ditemukan."
+            )
+
+        if platform != "threads":
+            continue
+
+        if not _has_valid_threads_comments(
+            job.get("thread_comments")
+        ):
+            job = _update_legacy_threads_job(
+                client,
+                job,
+                desired_job,
+            )
+
+            final_jobs[platform] = job
+
+        _validate_stored_threads_comments(
+            job.get("thread_comments")
+        )
+
+    return final_jobs
 
 
 # ============================================================
@@ -729,16 +860,8 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         publishing_task_id = publishing_task["id"]
 
-        # Jika task sudah done, jangan membuat job ulang.
-        # Reuse hasil yang sudah tersimpan.
-        if publishing_task.get("status") == "done":
-            return {
-                "agent_name": "publishing",
-                "status": "done",
-                "output_data": (
-                    publishing_task.get("output_data") or {}
-                ),
-            }
+        # Jangan langsung return ketika task berstatus done.
+        # Job lama tetap perlu diperiksa dan diverifikasi.
 
         mark_task_running(
             client,
@@ -790,6 +913,11 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 thread_comments=thread_comments,
             )
 
+            if platform == "threads":
+                _validate_stored_threads_comments(
+                    job.get("thread_comments")
+                )
+
             desired_jobs[platform] = job
 
         # 9. EXISTING JOBS
@@ -798,11 +926,13 @@ def run_publishing_agent(run_id: UUID) -> dict:
             run_id,
         )
 
-        # Perbaiki job Threads lama yang belum memiliki komentar.
         for platform, desired_job in desired_jobs.items():
             existing_job = existing_jobs.get(platform)
 
-            if existing_job:
+            if not existing_job:
+                continue
+
+            if platform == "threads":
                 existing_jobs[platform] = (
                     _update_legacy_threads_job(
                         client,
@@ -834,6 +964,20 @@ def run_publishing_agent(run_id: UUID) -> dict:
                     "Tidak semua publishing jobs berhasil dibuat."
                 )
 
+            # Pastikan komentar ikut tersimpan pada hasil INSERT.
+            for inserted_job in inserted_jobs:
+                if inserted_job.get("platform") != "threads":
+                    continue
+
+                if not _has_valid_threads_comments(
+                    inserted_job.get("thread_comments")
+                ):
+                    print(
+                        "PERINGATAN: Komentar Threads tidak terlihat "
+                        "pada hasil INSERT. Akan diverifikasi ulang "
+                        "dari database."
+                    )
+
         # 11. LOAD ULANG JOBS
         final_jobs = _existing_job_map(
             client,
@@ -852,12 +996,19 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 f"{missing_platform_jobs}"
             )
 
+        # 12. VERIFIKASI DAN REPAIR DARI DATABASE
+        final_jobs = _verify_and_repair_final_jobs(
+            client,
+            final_jobs,
+            desired_jobs,
+        )
+
         selected_jobs = [
             final_jobs[platform]
             for platform in desired_jobs
         ]
 
-        # 12. OUTPUT
+        # 13. OUTPUT
         output_data = {
             "decision": "pending_approval",
             "message": (
@@ -886,7 +1037,8 @@ def run_publishing_agent(run_id: UUID) -> dict:
         print(
             "Publishing Agent selesai | "
             f"required_platforms={list(required_platforms.keys())} | "
-            f"created_jobs={len(inserted_jobs)}"
+            f"created_jobs={len(inserted_jobs)} | "
+            "Threads comments validated"
         )
 
         return {
