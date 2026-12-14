@@ -77,10 +77,7 @@ def _normalize_content_format(value: str) -> str:
     return aliases.get(value, value)
 
 
-def _get_platform_strategy(
-    client,
-    run_id: UUID,
-) -> dict:
+def _get_platform_strategy(client, run_id: UUID) -> dict:
     response = (
         client.table("agent_tasks")
         .select("status, output_data")
@@ -93,16 +90,12 @@ def _get_platform_strategy(
     rows = response.data or []
 
     if not rows:
-        raise RuntimeError(
-            "Content Analyze task tidak ditemukan."
-        )
+        raise RuntimeError("Content Analyze task tidak ditemukan.")
 
     task = rows[0]
 
     if task.get("status") != "done":
-        raise RuntimeError(
-            "Content Analyze Agent belum selesai."
-        )
+        raise RuntimeError("Content Analyze Agent belum selesai.")
 
     output_data = task.get("output_data") or {}
 
@@ -121,18 +114,13 @@ def _get_platform_strategy(
     return strategy
 
 
-def _get_required_platforms(
-    strategy: dict,
-) -> dict[str, dict]:
+def _get_required_platforms(strategy: dict) -> dict[str, dict]:
     result = {}
 
     for raw_platform, config in strategy.items():
         platform = _normalize_platform(raw_platform)
 
-        if not platform:
-            continue
-
-        if not isinstance(config, dict):
+        if not platform or not isinstance(config, dict):
             continue
 
         content_format = _normalize_content_format(
@@ -161,9 +149,7 @@ def _get_required_platforms(
 
         if content_format in CAROUSEL_FORMATS:
             raise RuntimeError(
-                f"Format carousel untuk {platform} belum dapat "
-                "dipublikasikan karena sistem image_assets saat ini "
-                "hanya menyediakan satu gambar per platform."
+                f"Format carousel untuk {platform} belum didukung."
             )
 
         result[platform] = {
@@ -173,8 +159,7 @@ def _get_required_platforms(
 
     if not result:
         raise RuntimeError(
-            "Tidak ada platform publikasi yang valid "
-            "dalam platform_strategy."
+            "Tidak ada platform publikasi yang valid."
         )
 
     return result
@@ -203,16 +188,13 @@ def _get_video_path(video_data: dict) -> str:
 
     if not video_path:
         raise RuntimeError(
-            "Path video MP4 tidak ditemukan pada output Video Agent."
+            "Path video MP4 tidak ditemukan."
         )
 
     return str(video_path)
 
 
-def _get_video_data(
-    task_by_agent: dict,
-    required_platforms: dict,
-) -> dict | None:
+def _get_video_data(task_by_agent: dict, required_platforms: dict) -> dict | None:
     needs_video = any(
         config.get("content_format") in VIDEO_FORMATS
         for config in required_platforms.values()
@@ -223,33 +205,19 @@ def _get_video_data(
 
     video_task = task_by_agent.get("video")
 
-    if (
-        not video_task
-        or video_task.get("status") != "done"
-    ):
+    if not video_task or video_task.get("status") != "done":
         raise RuntimeError(
-            "Platform membutuhkan video, tetapi Video Agent "
-            "belum menyelesaikan pembuatan video."
+            "Video Agent belum menyelesaikan pembuatan video."
         )
 
     video_data = video_task.get("output_data") or {}
-
     video_path = _get_video_path(video_data)
 
-    video_bucket = (
-        video_data.get("video_bucket")
-        or BUCKET_NAME
-    )
-
-    video_mime_type = (
-        video_data.get("video_mime_type")
-        or "video/mp4"
-    )
+    video_bucket = video_data.get("video_bucket") or BUCKET_NAME
+    video_mime_type = video_data.get("video_mime_type") or "video/mp4"
 
     if video_mime_type != "video/mp4":
-        raise RuntimeError(
-            "Format video harus MP4."
-        )
+        raise RuntimeError("Format video harus MP4.")
 
     return {
         "path": video_path,
@@ -262,10 +230,7 @@ def _get_video_data(
 # COPYWRITER HELPERS
 # ============================================================
 
-def _find_platform_content(
-    copywriter_data: dict,
-    platform: str,
-) -> dict:
+def _find_platform_content(copywriter_data: dict, platform: str) -> dict:
     aliases = {
         "facebook": ("facebook", "fb"),
         "instagram": (
@@ -302,14 +267,8 @@ def _find_platform_content(
     return {}
 
 
-def _get_content_caption(
-    copywriter_data: dict,
-    platform: str,
-) -> str:
-    content = _find_platform_content(
-        copywriter_data,
-        platform,
-    )
+def _get_content_caption(copywriter_data: dict, platform: str) -> str:
+    content = _find_platform_content(copywriter_data, platform)
 
     if not content:
         raise RuntimeError(
@@ -322,14 +281,10 @@ def _get_content_caption(
         or ""
     ).strip()
 
-    cta = str(
-        content.get("cta") or ""
-    ).strip()
+    cta = str(content.get("cta") or "").strip()
 
     if not caption:
-        raise RuntimeError(
-            f"Caption {platform} masih kosong."
-        )
+        raise RuntimeError(f"Caption {platform} masih kosong.")
 
     if cta and cta not in caption:
         caption += "\n\n" + cta
@@ -337,14 +292,59 @@ def _get_content_caption(
     return caption
 
 
+def _get_threads_comments(content: dict) -> list[dict]:
+    """
+    Format database:
+    [
+        {"sequence": 1, "text": "..."},
+        ...
+        {"sequence": 5, "text": "..."}
+    ]
+    """
+
+    raw_comments = content.get("comments")
+
+    if not isinstance(raw_comments, list):
+        raise RuntimeError(
+            "Copywriter Threads belum menghasilkan daftar comments."
+        )
+
+    if len(raw_comments) != 5:
+        raise RuntimeError(
+            "Threads harus memiliki tepat lima komentar. "
+            f"Ditemukan: {len(raw_comments)}."
+        )
+
+    comments = []
+
+    for index, item in enumerate(raw_comments, start=1):
+        if isinstance(item, dict):
+            text = str(
+                item.get("text")
+                or item.get("content")
+                or ""
+            ).strip()
+        else:
+            text = str(item or "").strip()
+
+        if not text:
+            raise RuntimeError(
+                f"Komentar Threads nomor {index} kosong."
+            )
+
+        comments.append({
+            "sequence": index,
+            "text": text,
+        })
+
+    return comments
+
+
 # ============================================================
 # IMAGE ASSET HELPERS
 # ============================================================
 
-def _get_ready_image_asset(
-    assets: list[dict],
-    platform: str,
-) -> dict:
+def _get_ready_image_asset(assets: list[dict], platform: str) -> dict:
     asset_platform = PLATFORM_ASSET_MAPPING.get(platform)
 
     if not asset_platform:
@@ -365,8 +365,7 @@ def _get_ready_image_asset(
         return asset
 
     raise RuntimeError(
-        f"Image asset {platform} tidak ditemukan, "
-        "belum ready, atau image_path kosong."
+        f"Image asset {platform} tidak ditemukan atau belum ready."
     )
 
 
@@ -374,10 +373,7 @@ def _get_ready_image_asset(
 # PUBLISHING JOB HELPERS
 # ============================================================
 
-def _existing_job_map(
-    client,
-    run_id: UUID,
-) -> dict[str, dict]:
+def _existing_job_map(client, run_id: UUID) -> dict[str, dict]:
     response = (
         client.table("publishing_jobs")
         .select("*")
@@ -403,6 +399,7 @@ def _build_publishing_job(
     caption: str,
     video_data: dict | None,
     assets: list[dict],
+    thread_comments: list[dict] | None = None,
 ) -> dict:
     content_format = config.get("content_format")
 
@@ -413,10 +410,10 @@ def _build_publishing_job(
         "status": "pending_approval",
     }
 
-    # --------------------------------------------------------
-    # VIDEO
-    # --------------------------------------------------------
+    if platform == "threads":
+        base_job["thread_comments"] = thread_comments or []
 
+    # VIDEO
     if content_format in VIDEO_FORMATS:
         if not video_data:
             raise RuntimeError(
@@ -427,9 +424,8 @@ def _build_publishing_job(
             config.get("placement") or ""
         ).strip().lower()
 
-        if not placement:
-            if platform in ("instagram", "facebook"):
-                placement = "reels"
+        if not placement and platform in ("instagram", "facebook"):
+            placement = "reels"
 
         return {
             **base_job,
@@ -439,15 +435,9 @@ def _build_publishing_job(
             "media_bucket": video_data["bucket"],
         }
 
-    # --------------------------------------------------------
     # IMAGE
-    # --------------------------------------------------------
-
     if content_format in IMAGE_FORMATS:
-        asset = _get_ready_image_asset(
-            assets,
-            platform,
-        )
+        asset = _get_ready_image_asset(assets, platform)
 
         placement = str(
             config.get("placement") or ""
@@ -464,19 +454,13 @@ def _build_publishing_job(
             "media_bucket": BUCKET_NAME,
         }
 
-    # --------------------------------------------------------
     # TEXT
-    # --------------------------------------------------------
-
     if content_format in TEXT_FORMATS:
         if platform != "threads":
             raise RuntimeError(
-                f"Format text tanpa media belum diaktifkan "
-                f"untuk platform {platform}."
+                f"Format text tanpa media belum diaktifkan untuk {platform}."
             )
 
-        # media_type harus NULL karena constraint database
-        # hanya mengizinkan NULL, image, dan video.
         return {
             **base_job,
             "media_type": None,
@@ -490,6 +474,53 @@ def _build_publishing_job(
     )
 
 
+def _update_legacy_threads_job(
+    client,
+    existing_job: dict,
+    desired_job: dict,
+) -> dict:
+    """
+    Mengisi komentar untuk job lama yang belum memilikinya.
+    Tidak mengubah job yang sudah mulai dipublikasikan.
+    """
+
+    if existing_job.get("platform") != "threads":
+        return existing_job
+
+    if existing_job.get("thread_comments"):
+        return existing_job
+
+    if existing_job.get("platform_post_id"):
+        return existing_job
+
+    if existing_job.get("status") not in (
+        "pending_approval",
+        "approved",
+    ):
+        return existing_job
+
+    comments = desired_job.get("thread_comments") or []
+
+    if len(comments) != 5:
+        raise RuntimeError(
+            "Job Threads lama belum memiliki lima komentar yang valid."
+        )
+
+    response = (
+        client.table("publishing_jobs")
+        .update({"thread_comments": comments})
+        .eq("id", existing_job["id"])
+        .execute()
+    )
+
+    if response.data:
+        return response.data[0]
+
+    raise RuntimeError(
+        "Gagal memperbarui komentar pada publishing job Threads lama."
+    )
+
+
 # ============================================================
 # PUBLISHING AGENT
 # ============================================================
@@ -499,10 +530,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
     publishing_task_id = None
 
     try:
-        # ----------------------------------------------------
         # 1. LOAD TASKS
-        # ----------------------------------------------------
-
         response = (
             client.table("agent_tasks")
             .select("*")
@@ -517,16 +545,10 @@ def run_publishing_agent(run_id: UUID) -> dict:
             for task in tasks
         }
 
-        # ----------------------------------------------------
         # 2. VALIDASI QUALITY
-        # ----------------------------------------------------
-
         quality_task = task_by_agent.get("quality")
 
-        if (
-            not quality_task
-            or quality_task.get("status") != "done"
-        ):
+        if not quality_task or quality_task.get("status") != "done":
             raise RuntimeError(
                 "Quality Agent belum menyelesaikan pemeriksaan."
             )
@@ -538,66 +560,38 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 "Konten belum disetujui Quality Agent."
             )
 
-        # ----------------------------------------------------
         # 3. VALIDASI COPYWRITER
-        # ----------------------------------------------------
-
         copywriter_task = task_by_agent.get("copywriter")
 
-        if (
-            not copywriter_task
-            or copywriter_task.get("status") != "done"
-        ):
+        if not copywriter_task or copywriter_task.get("status") != "done":
             raise RuntimeError(
                 "Hasil Copywriter Agent belum tersedia."
             )
 
-        copywriter_data = (
-            copywriter_task.get("output_data") or {}
-        )
+        copywriter_data = copywriter_task.get("output_data") or {}
 
         if not isinstance(copywriter_data, dict):
             raise RuntimeError(
                 "Output Copywriter harus berupa JSON object."
             )
 
-        # ----------------------------------------------------
-        # 4. BACA PRODUCTION REQUIREMENTS
-        # ----------------------------------------------------
+        # 4. PRODUCTION REQUIREMENTS
+        strategy = _get_platform_strategy(client, run_id)
+        required_platforms = _get_required_platforms(strategy)
 
-        strategy = _get_platform_strategy(
-            client,
-            run_id,
-        )
+        print(f"Publishing requirements: {required_platforms}")
 
-        required_platforms = _get_required_platforms(
-            strategy
-        )
-
-        print(
-            "Publishing requirements: "
-            f"{required_platforms}"
-        )
-
-        # ----------------------------------------------------
-        # 5. VALIDASI VIDEO SESUAI KEBUTUHAN
-        # ----------------------------------------------------
-
+        # 5. VIDEO
         video_data = _get_video_data(
             task_by_agent,
             required_platforms,
         )
 
-        # ----------------------------------------------------
-        # 6. VALIDASI PUBLISHING TASK
-        # ----------------------------------------------------
-
+        # 6. PUBLISHING TASK
         publishing_task = task_by_agent.get("publishing")
 
         if not publishing_task:
-            raise RuntimeError(
-                "Publishing task tidak ditemukan."
-            )
+            raise RuntimeError("Publishing task tidak ditemukan.")
 
         publishing_task_id = publishing_task["id"]
 
@@ -605,9 +599,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
             return {
                 "agent_name": "publishing",
                 "status": "done",
-                "output_data": (
-                    publishing_task.get("output_data") or {}
-                ),
+                "output_data": publishing_task.get("output_data") or {},
             }
 
         mark_task_running(
@@ -617,10 +609,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
             "publishing",
         )
 
-        # ----------------------------------------------------
-        # 7. LOAD IMAGE ASSETS
-        # ----------------------------------------------------
-
+        # 7. IMAGE ASSETS
         assets_response = (
             client.table("image_assets")
             .select("id, platform, image_path, status")
@@ -630,17 +619,24 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         assets = assets_response.data or []
 
-        # ----------------------------------------------------
-        # 8. SIAPKAN CAPTION DAN JOB
-        # ----------------------------------------------------
-
+        # 8. BUILD JOBS
         desired_jobs = {}
 
         for platform, config in required_platforms.items():
+            content = _find_platform_content(
+                copywriter_data,
+                platform,
+            )
+
             caption = _get_content_caption(
                 copywriter_data,
                 platform,
             )
+
+            thread_comments = None
+
+            if platform == "threads":
+                thread_comments = _get_threads_comments(content)
 
             job = _build_publishing_job(
                 run_id=run_id,
@@ -649,18 +645,24 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 caption=caption,
                 video_data=video_data,
                 assets=assets,
+                thread_comments=thread_comments,
             )
 
             desired_jobs[platform] = job
 
-        # ----------------------------------------------------
-        # 9. CEK JOB YANG SUDAH ADA
-        # ----------------------------------------------------
+        # 9. EXISTING JOBS
+        existing_jobs = _existing_job_map(client, run_id)
 
-        existing_jobs = _existing_job_map(
-            client,
-            run_id,
-        )
+        # Perbaiki job Threads lama yang belum memiliki komentar.
+        for platform, desired_job in desired_jobs.items():
+            existing_job = existing_jobs.get(platform)
+
+            if existing_job:
+                existing_jobs[platform] = _update_legacy_threads_job(
+                    client,
+                    existing_job,
+                    desired_job,
+                )
 
         missing_jobs = [
             job
@@ -684,18 +686,8 @@ def run_publishing_agent(run_id: UUID) -> dict:
                     "Tidak semua publishing jobs berhasil dibuat."
                 )
 
-        # ----------------------------------------------------
-        # 10. AMBIL ULANG SELURUH JOB
-        # ----------------------------------------------------
-
-        final_jobs = _existing_job_map(
-            client,
-            run_id,
-        )
-
-        # ----------------------------------------------------
-        # 11. VALIDASI JOB YANG DIBUTUHKAN
-        # ----------------------------------------------------
+        # 10. LOAD ULANG JOBS
+        final_jobs = _existing_job_map(client, run_id)
 
         missing_platform_jobs = [
             platform
@@ -705,8 +697,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         if missing_platform_jobs:
             raise RuntimeError(
-                "Publishing jobs belum lengkap: "
-                f"{missing_platform_jobs}"
+                f"Publishing jobs belum lengkap: {missing_platform_jobs}"
             )
 
         selected_jobs = [
@@ -714,10 +705,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
             for platform in desired_jobs
         ]
 
-        # ----------------------------------------------------
-        # 12. SIMPAN OUTPUT
-        # ----------------------------------------------------
-
+        # 11. OUTPUT
         output_data = {
             "decision": "pending_approval",
             "message": (
@@ -758,9 +746,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
     except Exception as exc:
         error_message = str(exc)
 
-        print(
-            f"Publishing Agent gagal: {error_message}"
-        )
+        print(f"Publishing Agent gagal: {error_message}")
 
         if publishing_task_id:
             try:

@@ -23,6 +23,7 @@ THREADS_GRAPH_BASE = "https://graph.threads.net/v1.0"
 THREADS_SCOPES = [
     "threads_basic",
     "threads_content_publish",
+    "threads_manage_replies",
 ]
 
 
