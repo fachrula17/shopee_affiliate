@@ -52,6 +52,35 @@ def get_gemini_model() -> str:
     )
 
 
+def get_gemini_fallback_models() -> list[str]:
+    """
+    Mengambil daftar model alternatif dari environment.
+
+    Default menggunakan Gemini Flash alternatif.
+    Daftar dapat diubah melalui GEMINI_FALLBACK_MODELS.
+    """
+
+    configured = os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-2.5-flash",
+    )
+
+    primary = get_gemini_model()
+
+    models = [
+        item.strip()
+        for item in configured.split(",")
+        if item.strip()
+    ]
+
+    # Hilangkan duplikasi dan model utama.
+    return list(dict.fromkeys(
+        model
+        for model in models
+        if model != primary
+    ))
+
+
 def get_gemini_image_model() -> str:
     return (
         os.getenv("GEMINI_IMAGE_MODEL")
@@ -68,6 +97,70 @@ def is_gemini_image_gen_enabled() -> bool:
         "true",
         "yes",
     }
+
+
+# =========================================================
+# GEMINI ERROR HANDLING
+# =========================================================
+
+def _is_retryable_gemini_error(
+    exc: Exception,
+) -> bool:
+    """
+    Memeriksa error sementara Gemini.
+
+    Error sementara:
+    - 429 RESOURCE_EXHAUSTED
+    - 500 INTERNAL
+    - 502 BAD GATEWAY
+    - 503 UNAVAILABLE
+    - 504 DEADLINE EXCEEDED
+    - Timeout dan gangguan koneksi.
+    """
+
+    message = str(exc).lower()
+
+    retryable_signals = (
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "unavailable",
+        "high demand",
+        "resource_exhausted",
+        "rate limit",
+        "quota",
+        "internal server error",
+        "deadline exceeded",
+        "timeout",
+        "temporarily",
+        "connection reset",
+        "connection error",
+    )
+
+    return any(
+        signal in message
+        for signal in retryable_signals
+    )
+
+
+def _get_gemini_client(api_key: str):
+    """
+    Membuat client Gemini.
+
+    Retry dikelola sendiri agar perpindahan model
+    dan jumlah percobaan dapat dikontrol.
+    """
+
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            retry_options=types.HttpRetryOptions(
+                attempts=1,
+            )
+        ),
+    )
 
 
 # =========================================================
@@ -164,7 +257,6 @@ def _normalize_image_mime_type(
 ) -> str:
     """
     Mengutamakan format gambar yang terdeteksi dari bytes.
-    Jika tidak terdeteksi, gunakan MIME type yang diberikan.
     """
 
     detected = _detect_image_mime_type(
@@ -211,12 +303,6 @@ def _extract_image_bytes(
 ) -> bytes | None:
     """
     Mengambil gambar dari respons Gemini.
-
-    Mendukung:
-    - inline_data.data berupa bytes.
-    - inline_data.data berupa base64 string.
-    - response.candidates.
-    - response.parts sebagai fallback.
     """
 
     parts_to_check = []
@@ -315,7 +401,6 @@ def _prepare_cloudflare_reference(
 
             image = ImageOps.exif_transpose(image)
 
-            # Menjaga transparansi PNG dengan latar putih.
             if image.mode in ("RGBA", "LA") or (
                 image.mode == "P"
                 and "transparency" in image.info
@@ -360,22 +445,18 @@ def _prepare_cloudflare_reference(
 
 
 # =========================================================
-# CLOUDFLARE IMAGE GENERATION
+# CLOUDFLARE IMAGE PROMPT
 # =========================================================
 
-def _build_cloudflare_prompt(original_prompt: str = "") -> str:
-    """
-    Membuat prompt Cloudflare berdasarkan arahan Design Agent.
-
-    Mengambil arahan kreatif yang relevan tanpa membawa
-    seluruh instruksi panjang Gemini, khususnya daftar
-    larangan dan instruksi yang tidak diperlukan.
-    """
+def _build_cloudflare_prompt(
+    original_prompt: str = "",
+) -> str:
 
     def extract_section(
         source: str,
         heading: str,
     ) -> str:
+
         pattern = (
             rf"^{re.escape(heading)}:\s*\n"
             rf"(.*?)"
@@ -399,31 +480,40 @@ def _build_cloudflare_prompt(original_prompt: str = "") -> str:
 
     sections = {
         "Product": extract_section(
-            original_prompt, "PRODUCT"
+            original_prompt,
+            "PRODUCT",
         ),
         "Creative concept": extract_section(
-            original_prompt, "CREATIVE CONCEPT"
+            original_prompt,
+            "CREATIVE CONCEPT",
         ),
         "Art direction": extract_section(
-            original_prompt, "ART DIRECTION"
+            original_prompt,
+            "ART DIRECTION",
         ),
         "Composition": extract_section(
-            original_prompt, "OBJECT COMPOSITION"
+            original_prompt,
+            "OBJECT COMPOSITION",
         ),
         "Environment": extract_section(
-            original_prompt, "BACKGROUND"
+            original_prompt,
+            "BACKGROUND",
         ),
         "Lighting": extract_section(
-            original_prompt, "LIGHTING"
+            original_prompt,
+            "LIGHTING",
         ),
         "Camera angle": extract_section(
-            original_prompt, "CAMERA ANGLE"
+            original_prompt,
+            "CAMERA ANGLE",
         ),
         "Color direction": extract_section(
-            original_prompt, "COLOR DIRECTION"
+            original_prompt,
+            "COLOR DIRECTION",
         ),
         "Additional direction": extract_section(
-            original_prompt, "ADDITIONAL VISUAL DIRECTION"
+            original_prompt,
+            "ADDITIONAL VISUAL DIRECTION",
         ),
     }
 
@@ -434,56 +524,52 @@ def _build_cloudflare_prompt(original_prompt: str = "") -> str:
     )
 
     return f"""
-        Create one high-quality, realistic commercial product photograph.
+Create one high-quality, realistic commercial product photograph.
 
-        PRODUCT IDENTITY:
-        Use the attached reference image as the primary source
-        for the physical identity of the product.
+PRODUCT IDENTITY:
+Use the attached reference image as the primary source
+for the physical identity of the product.
 
-        Preserve the product's recognizable shape, proportions,
-        colors, materials, surface texture, construction,
-        and visible details.
+Preserve the product's recognizable shape, proportions,
+colors, materials, surface texture, construction,
+and visible details.
 
-        Do not replace the product with another product.
-        Do not invent product features or accessories.
+Do not replace the product with another product.
+Do not invent product features or accessories.
 
-        CREATIVE ART DIRECTION:
-        {creative_direction}
+CREATIVE ART DIRECTION:
+{creative_direction}
 
-        PHOTOGRAPHY QUALITY:
-        Create a visually rich and professionally art-directed
-        commercial photograph.
+PHOTOGRAPHY QUALITY:
+Create a visually rich and professionally art-directed
+commercial photograph.
 
-        Use realistic environmental details, natural depth,
-        balanced composition, believable shadows,
-        professional lighting, and realistic reflections.
+Use realistic environmental details, natural depth,
+balanced composition, believable shadows,
+professional lighting, and realistic reflections.
 
-        The product must remain clearly recognizable
-        and be the main subject of the image.
+The product must remain clearly recognizable
+and be the main subject of the image.
 
-        Create a new photographic environment based on
-        the creative direction above.
+Create a new photographic environment based on
+the creative direction above.
 
-        The final result must look like a real commercial
-        product campaign photograph, not a graphic design template.
+The final result must look like a real commercial
+product campaign photograph, not a graphic design template.
 
-        Generate one complete image filling the entire canvas.
-        """.strip()
+Generate one complete image filling the entire canvas.
+""".strip()
+
+
+# =========================================================
+# CLOUDFLARE IMAGE GENERATION
+# =========================================================
 
 def generate_cloudflare_image(
     prompt: str,
     aspect_ratio: str = "1:1",
     reference_image_bytes: bytes | None = None,
 ) -> bytes | None:
-    """
-    Cloudflare FLUX.2 Klein 9B.
-
-    - Menggunakan konsep kreatif dari Design Agent.
-    - Mempertahankan foto referensi produk.
-    - Menangani error 3030 secara khusus.
-    - Tidak menggunakan gambar diagnosis sebagai aset produksi.
-    - Tidak menganggap respons gagal sebagai gambar berhasil.
-    """
 
     if not is_cloudflare_image_fallback_enabled():
         print("Cloudflare Image Fallback tidak aktif.")
@@ -508,11 +594,16 @@ def generate_cloudflare_image(
         f"{account_id}/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
     )
 
-    width, height = _cloudflare_dimensions(aspect_ratio)
+    width, height = _cloudflare_dimensions(
+        aspect_ratio
+    )
 
-    cloudflare_prompt = _build_cloudflare_prompt(prompt)
+    cloudflare_prompt = _build_cloudflare_prompt(
+        prompt
+    )
 
     def submit_request() -> httpx.Response:
+
         data = {
             "prompt": cloudflare_prompt,
             "width": str(width),
@@ -523,8 +614,10 @@ def generate_cloudflare_image(
         files = None
 
         if reference_image_bytes:
-            reference_bytes = _prepare_cloudflare_reference(
-                reference_image_bytes
+            reference_bytes = (
+                _prepare_cloudflare_reference(
+                    reference_image_bytes
+                )
             )
 
             files = {
@@ -555,10 +648,6 @@ def generate_cloudflare_image(
 
         response = submit_request()
 
-        # -------------------------------------------------
-        # 1. PERIKSA ERROR MODERASI 3030
-        # -------------------------------------------------
-
         try:
             payload = response.json()
         except Exception:
@@ -580,17 +669,10 @@ def generate_cloudflare_image(
 
             print(
                 "Gambar tidak digunakan dan tidak disimpan. "
-                "Periksa kesesuaian prompt dan foto referensi "
-                "dengan kebijakan penyedia."
+                "Periksa kesesuaian prompt dan foto referensi."
             )
 
-            # Jangan mencoba menggunakan gambar tanpa referensi.
-            # Jangan menggunakan hasil diagnosis sebagai aset.
             return None
-
-        # -------------------------------------------------
-        # 2. PERIKSA STATUS HTTP
-        # -------------------------------------------------
 
         if response.status_code != 200:
             print(
@@ -600,20 +682,12 @@ def generate_cloudflare_image(
             )
             return None
 
-        # -------------------------------------------------
-        # 3. PERIKSA STATUS API
-        # -------------------------------------------------
-
         if not payload.get("success"):
             print(
                 "Cloudflare mengembalikan success=false: "
                 f"{str(errors or payload)[:400]}"
             )
             return None
-
-        # -------------------------------------------------
-        # 4. AMBIL GAMBAR
-        # -------------------------------------------------
 
         result = payload.get("result") or {}
         encoded_image = result.get("image")
@@ -674,9 +748,10 @@ def generate_cloudflare_image(
             f"{str(exc)[:400]}"
         )
         return None
-    
+
+
 # =========================================================
-# GEMINI TEXT GENERATION
+# GEMINI TEXT GENERATION WITH MODEL FALLBACK
 # =========================================================
 
 def generate_text(
@@ -686,9 +761,18 @@ def generate_text(
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
 ) -> str:
+    """
+    Gemini Text Generation dengan fallback model.
+
+    Urutan:
+    1. Model utama dari GEMINI_MODEL.
+    2. Model alternatif dari GEMINI_FALLBACK_MODELS.
+    3. Maksimal dua percobaan per model jika error sementara.
+
+    Mendukung text, JSON, dan image + text.
+    """
 
     api_key = os.getenv("GEMINI_API_KEY")
-    model = get_gemini_model()
 
     if not api_key:
         raise RuntimeError(
@@ -700,80 +784,131 @@ def generate_text(
             "Prompt Gemini tidak boleh kosong."
         )
 
-    try:
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(
-                retry_options=types.HttpRetryOptions(
-                    attempts=5,
-                    initial_delay=1.0,
-                    max_delay=20.0,
-                    exp_base=2.0,
-                    jitter=1.0,
-                )
+    primary_model = get_gemini_model()
+
+    models = [
+        primary_model,
+        *get_gemini_fallback_models(),
+    ]
+
+    config_kwargs = {}
+
+    if system_instruction:
+        config_kwargs["system_instruction"] = (
+            system_instruction
+        )
+
+    if response_mime_type:
+        config_kwargs["response_mime_type"] = (
+            response_mime_type
+        )
+
+    config = (
+        types.GenerateContentConfig(
+            **config_kwargs
+        )
+        if config_kwargs
+        else None
+    )
+
+    contents = prompt
+
+    if image_bytes:
+        mime_type = _normalize_image_mime_type(
+            image_bytes,
+            image_mime_type,
+        )
+
+        contents = [
+            types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=mime_type,
             ),
-        )
+            prompt,
+        ]
 
-        config_kwargs = {}
+    client = _get_gemini_client(api_key)
 
-        if system_instruction:
-            config_kwargs["system_instruction"] = (
-                system_instruction
+    errors = []
+
+    for model_index, model in enumerate(models):
+
+        # Dua percobaan per model.
+        for attempt in range(2):
+
+            try:
+                print(
+                    "Gemini Text Generation: "
+                    f"model={model}, "
+                    f"attempt={attempt + 1}/2"
+                )
+
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+
+                result = (
+                    getattr(response, "text", None)
+                    if response
+                    else None
+                )
+
+                if not result or not result.strip():
+                    raise RuntimeError(
+                        f"Model {model} tidak menghasilkan teks."
+                    )
+
+                if model != primary_model:
+                    print(
+                        "Gemini fallback berhasil: "
+                        f"model={model}"
+                    )
+
+                return result.strip()
+
+            except Exception as exc:
+
+                error_message = str(exc)
+
+                errors.append(
+                    f"{model}: {error_message[:300]}"
+                )
+
+                print(
+                    "Gemini model gagal: "
+                    f"{model}, "
+                    f"attempt={attempt + 1}/2, "
+                    f"error={error_message[:250]}"
+                )
+
+                # Jangan mengulang error permanen.
+                if not _is_retryable_gemini_error(exc):
+                    raise RuntimeError(
+                        "Gemini mengalami error permanen "
+                        f"pada model {model}: {error_message}"
+                    ) from exc
+
+                # Jeda sebelum retry model yang sama.
+                if attempt == 0:
+                    time.sleep(2)
+
+        # Pindah ke model alternatif.
+        if model_index < len(models) - 1:
+            print(
+                "Mencoba model Gemini alternatif: "
+                f"{models[model_index + 1]}"
             )
 
-        if response_mime_type:
-            config_kwargs["response_mime_type"] = (
-                response_mime_type
-            )
+    error_summary = "\n".join(errors)
 
-        config = (
-            types.GenerateContentConfig(
-                **config_kwargs
-            )
-            if config_kwargs
-            else None
-        )
-
-        contents = prompt
-
-        if image_bytes:
-            mime_type = _normalize_image_mime_type(
-                image_bytes,
-                image_mime_type,
-            )
-
-            contents = [
-                types.Part.from_bytes(
-                    data=image_bytes,
-                    mime_type=mime_type,
-                ),
-                prompt,
-            ]
-
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
-
-        result = (
-            getattr(response, "text", None)
-            if response
-            else None
-        )
-
-        if not result or not result.strip():
-            raise RuntimeError(
-                "Gemini tidak menghasilkan teks."
-            )
-
-        return result.strip()
-
-    except Exception as e:
-        raise RuntimeError(
-            "Gagal menghasilkan respons Gemini: "
-            f"{str(e)}"
-        ) from e
+    raise RuntimeError(
+        "Semua model Gemini gagal menghasilkan respons. "
+        "Kemungkinan layanan sedang mengalami gangguan "
+        "atau batas penggunaan tercapai.\n"
+        f"Detail:\n{error_summary}"
+    )
 
 
 # =========================================================
@@ -800,11 +935,11 @@ def generate_json(
     try:
         result = json.loads(cleaned)
 
-    except json.JSONDecodeError as e:
+    except json.JSONDecodeError as exc:
         raise RuntimeError(
             "Gemini menghasilkan format JSON "
-            f"yang tidak valid: {str(e)}"
-        ) from e
+            f"yang tidak valid: {str(exc)}"
+        ) from exc
 
     if not isinstance(result, (dict, list)):
         raise RuntimeError(
@@ -833,18 +968,13 @@ def generate_image(
 
     Cloudflare dicoba ketika:
     - Gemini terkena error kuota 429.
-    - Gemini masih dalam cooldown.
+    - Gemini mengalami error 503.
     - Gemini Image Gen dinonaktifkan.
     - Gemini tidak menghasilkan data gambar valid.
+    - Gemini masih dalam cooldown.
 
-    Gemini menggunakan prompt desain lengkap.
-    Cloudflare menggunakan prompt khusus yang lebih ringkas.
-    Foto produk tetap dikirim sebagai referensi visual.
-    Foto produk tetap dikirim sebagai referensi visual.
-
-    Mengembalikan:
-        Bytes gambar jika berhasil.
-        None jika semua provider gagal.
+    Mengembalikan bytes gambar jika berhasil,
+    atau None jika semua provider gagal.
     """
 
     global _IMAGE_GEN_QUOTA_DISABLED_UNTIL
@@ -861,7 +991,6 @@ def generate_image(
         else "1:1"
     )
 
-    # Validasi foto referensi jika tersedia.
     reference_mime_type = reference_image_mime_type
 
     if reference_image_bytes:
@@ -895,18 +1024,18 @@ def generate_image(
             reference_image_bytes=reference_image_bytes,
         )
 
-    # Gemini sengaja dinonaktifkan.
+    # Gemini Image dinonaktifkan.
     if not is_gemini_image_gen_enabled():
         print(
             "Gemini Image Gen tidak aktif. "
-            "Mencoba Cloudflare sebagai provider alternatif."
+            "Mencoba Cloudflare."
         )
 
         return run_cloudflare_fallback(
             "Gemini Image Gen dinonaktifkan."
         )
 
-    # Gemini masih dalam cooldown kuota.
+    # Gemini Image masih dalam cooldown.
     if time.time() < _IMAGE_GEN_QUOTA_DISABLED_UNTIL:
         print(
             "Gemini Image Gen masih dalam cooldown. "
@@ -914,7 +1043,7 @@ def generate_image(
         )
 
         return run_cloudflare_fallback(
-            "Gemini masih dalam cooldown kuota."
+            "Gemini masih dalam cooldown."
         )
 
     api_key = os.getenv("GEMINI_API_KEY")
@@ -931,14 +1060,8 @@ def generate_image(
 
     model = get_gemini_image_model()
 
-    # -----------------------------------------------------
-    # PRIMARY PROVIDER: GEMINI
-    # -----------------------------------------------------
-
     try:
-        client = genai.Client(
-            api_key=api_key,
-        )
+        client = _get_gemini_client(api_key)
 
         config_kwargs = {
             "response_modalities": ["IMAGE"],
@@ -999,8 +1122,7 @@ def generate_image(
 
         print(
             f"Gemini Image Gen ({model}) tidak "
-            "menghasilkan data gambar valid. "
-            "Mencoba Cloudflare."
+            "menghasilkan data gambar valid."
         )
 
         return run_cloudflare_fallback(
@@ -1008,6 +1130,7 @@ def generate_image(
         )
 
     except Exception as exc:
+
         error_message = str(exc)
 
         is_quota_error = (
@@ -1017,20 +1140,26 @@ def generate_image(
             or "rate limit" in error_message.lower()
         )
 
-        if is_quota_error:
+        is_temporary_error = (
+            _is_retryable_gemini_error(exc)
+        )
+
+        if is_quota_error or is_temporary_error:
+
             _IMAGE_GEN_QUOTA_DISABLED_UNTIL = (
                 time.time() + 300
             )
 
             print(
-                f"Gemini Image Gen ({model}) terkena "
-                "batas kuota. "
+                f"Gemini Image Gen ({model}) mengalami "
+                "gangguan sementara atau batas kuota. "
                 "Cooldown lokal selama 5 menit. "
                 f"Detail: {error_message[:300]}"
             )
 
             return run_cloudflare_fallback(
-                "Gemini mengembalikan error kuota 429."
+                "Gemini mengalami gangguan sementara "
+                "atau error kuota."
             )
 
         print(
