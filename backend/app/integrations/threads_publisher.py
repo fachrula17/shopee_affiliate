@@ -40,7 +40,6 @@ def format_threads_caption(caption: str) -> str:
         if reserve < MAX_THREADS_TEXT_LENGTH:
             body_limit = MAX_THREADS_TEXT_LENGTH - reserve
             trimmed_body = without_url[:body_limit].rstrip()
-
             return f"{trimmed_body}...\n\n{url}"
 
     return text[:MAX_THREADS_TEXT_LENGTH - 3].rstrip() + "..."
@@ -81,6 +80,27 @@ def _extract_threads_error(response: httpx.Response) -> str:
     return f"Threads API HTTP {response.status_code}"
 
 
+def _is_missing_resource_error(error: Exception | str) -> bool:
+    """
+    Code 24 berarti resource yang diminta tidak ditemukan.
+    Untuk konteks publish, container dapat dibuat ulang satu kali.
+    """
+    message = str(error).lower()
+
+    return bool(
+        re.search(r"code\s*=\s*24(?:\D|$)", message)
+        or "container_invalid:" in message
+    )
+
+
+def _is_definitive_api_error(error: Exception | str) -> bool:
+    message = str(error)
+    return (
+        message.startswith("Threads API error:")
+        or message.startswith("Threads API HTTP")
+    )
+
+
 def _create_signed_image_url(client, media_path: str) -> str:
     signed_result = client.storage.from_(BUCKET_NAME).create_signed_url(
         media_path,
@@ -107,7 +127,7 @@ def _wait_for_container_ready(
 ) -> None:
     last_status = None
 
-    for _ in range(CONTAINER_POLL_ATTEMPTS):
+    for attempt in range(CONTAINER_POLL_ATTEMPTS):
         response = http_client.get(
             f"{THREADS_GRAPH_BASE}/{container_id}",
             params={
@@ -117,7 +137,17 @@ def _wait_for_container_ready(
         )
 
         if response.is_error:
-            raise RuntimeError(_extract_threads_error(response))
+            error = _extract_threads_error(response)
+
+            if _is_missing_resource_error(error):
+                raise RuntimeError(
+                    f"CONTAINER_INVALID: {error}"
+                )
+
+            raise RuntimeError(
+                f"Gagal memeriksa status container {container_id}: "
+                f"{error}"
+            )
 
         data = response.json()
         last_status = data.get("status")
@@ -127,15 +157,18 @@ def _wait_for_container_ready(
 
         if last_status in ("ERROR", "EXPIRED"):
             raise RuntimeError(
-                "Container Threads gagal diproses: "
-                f"{data.get('error_message') or last_status}"
+                "CONTAINER_INVALID: Container Threads tidak dapat "
+                "digunakan. "
+                f"Status: {last_status}. "
+                f"Detail: {data.get('error_message') or 'Tidak tersedia'}"
             )
 
-        time.sleep(CONTAINER_POLL_INTERVAL_SECONDS)
+        if attempt < CONTAINER_POLL_ATTEMPTS - 1:
+            time.sleep(CONTAINER_POLL_INTERVAL_SECONDS)
 
     raise RuntimeError(
         "Container Threads belum siap setelah polling. "
-        f"Status terakhir: {last_status}"
+        f"ID: {container_id}. Status terakhir: {last_status}"
     )
 
 
@@ -199,7 +232,16 @@ def _create_text_container(
     )
 
     if response.is_error:
-        raise RuntimeError(_extract_threads_error(response))
+        stage = (
+            f"balasan untuk post {reply_to_id}"
+            if reply_to_id
+            else "Main Post"
+        )
+
+        raise RuntimeError(
+            f"Gagal membuat container {stage}: "
+            f"{_extract_threads_error(response)}"
+        )
 
     container_id = response.json().get("id")
 
@@ -209,6 +251,60 @@ def _create_text_container(
         )
 
     return str(container_id)
+
+
+def _create_main_container(
+    client,
+    http_client,
+    job,
+    user_id,
+    access_token,
+) -> str:
+    caption = str(job.get("caption") or "").strip()
+
+    if not caption:
+        raise RuntimeError("Caption Threads kosong.")
+
+    media_type = job.get("media_type")
+    media_path = job.get("media_path")
+
+    if media_type == "image" and media_path:
+        image_url = _create_signed_image_url(
+            client,
+            media_path,
+        )
+
+        response = http_client.post(
+            f"{THREADS_GRAPH_BASE}/{user_id}/threads",
+            data={
+                "media_type": "IMAGE",
+                "image_url": image_url,
+                "text": format_threads_caption(caption),
+                "access_token": access_token,
+            },
+        )
+
+        if response.is_error:
+            raise RuntimeError(
+                "Gagal membuat container gambar Main Post: "
+                f"{_extract_threads_error(response)}"
+            )
+
+        container_id = response.json().get("id")
+
+        if not container_id:
+            raise RuntimeError(
+                "Threads API tidak mengembalikan container gambar."
+            )
+
+        return str(container_id)
+
+    return _create_text_container(
+        http_client,
+        user_id,
+        access_token,
+        caption,
+    )
 
 
 def _publish_container(
@@ -226,7 +322,10 @@ def _publish_container(
     )
 
     if response.is_error:
-        raise RuntimeError(_extract_threads_error(response))
+        raise RuntimeError(
+            f"Gagal menerbitkan container {container_id}: "
+            f"{_extract_threads_error(response)}"
+        )
 
     post_id = response.json().get("id")
 
@@ -255,8 +354,8 @@ def _get_permalink(
         if response.is_success:
             return response.json().get("permalink")
 
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"Gagal mengambil permalink Threads: {exc}")
 
     return None
 
@@ -332,6 +431,57 @@ def _validate_thread_comments(raw_comments) -> list[dict]:
     return comments
 
 
+def _prepare_main_container(
+    client,
+    http_client,
+    job,
+    state,
+    user_id,
+    access_token,
+) -> str:
+    container_id = state.get("main_container_id")
+
+    if container_id:
+        try:
+            _wait_for_container_ready(
+                http_client,
+                str(container_id),
+                access_token,
+            )
+            return str(container_id)
+
+        except RuntimeError as exc:
+            if not _is_missing_resource_error(exc):
+                raise
+
+            print(
+                "Main container lama tidak valid. "
+                "Membuat container baru."
+            )
+
+            state.pop("main_container_id", None)
+            _save_publish_state(client, job["id"], state)
+
+    container_id = _create_main_container(
+        client,
+        http_client,
+        job,
+        user_id,
+        access_token,
+    )
+
+    state["main_container_id"] = str(container_id)
+    _save_publish_state(client, job["id"], state)
+
+    _wait_for_container_ready(
+        http_client,
+        str(container_id),
+        access_token,
+    )
+
+    return str(container_id)
+
+
 def _publish_main_post(
     client,
     http_client,
@@ -345,71 +495,22 @@ def _publish_main_post(
     if main_post_id:
         return str(main_post_id), state.get("main_permalink")
 
-    # Jika request publish sebelumnya tidak diketahui hasilnya,
-    # jangan menerbitkan ulang secara otomatis.
     if state.get("main_publish_started"):
         raise RuntimeError(
             "HASIL_PUBLIKASI_TIDAK_PASTI: permintaan publikasi "
-            "postingan utama sebelumnya mungkin sudah diterima Meta. "
+            "Main Post sebelumnya mungkin sudah diterima Meta. "
             "Periksa akun Threads sebelum melakukan retry."
         )
 
-    container_id = state.get("main_container_id")
+    container_id = _prepare_main_container(
+        client,
+        http_client,
+        job,
+        state,
+        user_id,
+        access_token,
+    )
 
-    if not container_id:
-        caption = str(job.get("caption") or "").strip()
-
-        if not caption:
-            raise RuntimeError("Caption Threads kosong.")
-
-        media_type = job.get("media_type")
-        media_path = job.get("media_path")
-
-        if media_type == "image" and media_path:
-            payload = {
-                "media_type": "IMAGE",
-                "image_url": _create_signed_image_url(
-                    client,
-                    media_path,
-                ),
-                "text": format_threads_caption(caption),
-                "access_token": access_token,
-            }
-
-            response = http_client.post(
-                f"{THREADS_GRAPH_BASE}/{user_id}/threads",
-                data=payload,
-            )
-
-            if response.is_error:
-                raise RuntimeError(_extract_threads_error(response))
-
-            container_id = response.json().get("id")
-
-        else:
-            container_id = _create_text_container(
-                http_client,
-                user_id,
-                access_token,
-                caption,
-            )
-
-        if not container_id:
-            raise RuntimeError(
-                "Threads API tidak mengembalikan container utama."
-            )
-
-        state["main_container_id"] = str(container_id)
-        _save_publish_state(client, job["id"], state)
-
-        if media_type == "image":
-            _wait_for_container_ready(
-                http_client,
-                str(container_id),
-                access_token,
-            )
-
-    # Simpan penanda sebelum request publish.
     state["main_publish_started"] = True
     _save_publish_state(client, job["id"], state)
 
@@ -418,22 +519,65 @@ def _publish_main_post(
             http_client,
             user_id,
             access_token,
-            str(container_id),
+            container_id,
         )
 
     except RuntimeError as exc:
-        # Respons HTTP error adalah respons definitif dari API.
-        # Boleh dicoba ulang menggunakan container yang sama.
-        message = str(exc)
+        if _is_missing_resource_error(exc):
+            # Code 24 adalah respons definitif bahwa resource tidak
+            # ditemukan. Buat container baru dan coba sekali lagi.
+            print(
+                "Threads menolak container Main Post dengan code 24. "
+                "Membuat container pengganti."
+            )
 
-        if message.startswith("Threads API error"):
             state["main_publish_started"] = False
+            state.pop("main_container_id", None)
             _save_publish_state(client, job["id"], state)
 
-        raise
+            new_container_id = _create_main_container(
+                client,
+                http_client,
+                job,
+                user_id,
+                access_token,
+            )
+
+            state["main_container_id"] = str(new_container_id)
+            _save_publish_state(client, job["id"], state)
+
+            _wait_for_container_ready(
+                http_client,
+                str(new_container_id),
+                access_token,
+            )
+
+            state["main_publish_started"] = True
+            _save_publish_state(client, job["id"], state)
+
+            try:
+                post_id = _publish_container(
+                    http_client,
+                    user_id,
+                    access_token,
+                    str(new_container_id),
+                )
+            except RuntimeError as retry_exc:
+                if _is_definitive_api_error(retry_exc):
+                    state["main_publish_started"] = False
+                    _save_publish_state(client, job["id"], state)
+                raise
+
+        else:
+            if _is_definitive_api_error(exc):
+                state["main_publish_started"] = False
+                _save_publish_state(client, job["id"], state)
+
+            raise
 
     state["main_post_id"] = post_id
     state["main_publish_started"] = False
+
     state["main_permalink"] = _get_permalink(
         http_client,
         post_id,
@@ -452,6 +596,30 @@ def _publish_main_post(
     )
 
     return post_id, state.get("main_permalink")
+
+
+def _create_reply_container(
+    http_client,
+    user_id,
+    access_token,
+    comment_text,
+    parent_id,
+) -> str:
+    container_id = _create_text_container(
+        http_client,
+        user_id,
+        access_token,
+        comment_text,
+        reply_to_id=parent_id,
+    )
+
+    _wait_for_container_ready(
+        http_client,
+        container_id,
+        access_token,
+    )
+
+    return container_id
 
 
 def _publish_thread_replies(
@@ -474,8 +642,6 @@ def _publish_thread_replies(
     for index, comment in enumerate(comments):
         sequence = index + 1
 
-        # Balasan pertama merespons postingan utama.
-        # Balasan berikutnya merespons balasan sebelumnya.
         parent_id = (
             main_post_id
             if index == 0
@@ -505,13 +671,39 @@ def _publish_thread_replies(
 
         container_id = item.get("container_id")
 
+        if container_id:
+            try:
+                _wait_for_container_ready(
+                    http_client,
+                    str(container_id),
+                    access_token,
+                )
+            except RuntimeError as exc:
+                if not _is_missing_resource_error(exc):
+                    raise
+
+                print(
+                    f"Container komentar {sequence} tidak valid. "
+                    "Membuat container baru."
+                )
+
+                container_id = None
+                item["container_id"] = None
+
+                state["replies"] = replies
+                _save_publish_state(
+                    client,
+                    job["id"],
+                    state,
+                )
+
         if not container_id:
-            container_id = _create_text_container(
+            container_id = _create_reply_container(
                 http_client,
                 user_id,
                 access_token,
                 comment["text"],
-                reply_to_id=parent_id,
+                parent_id,
             )
 
             item["container_id"] = str(container_id)
@@ -541,28 +733,76 @@ def _publish_thread_replies(
             )
 
         except RuntimeError as exc:
-            message = str(exc)
+            if _is_missing_resource_error(exc):
+                print(
+                    f"Threads menolak container komentar {sequence} "
+                    "dengan code 24. Membuat container pengganti."
+                )
 
-            if message.startswith("Threads API error"):
                 item["publish_started"] = False
-                state["replies"] = replies
+                item["container_id"] = None
 
+                state["replies"] = replies
                 _save_publish_state(
                     client,
                     job["id"],
                     state,
                 )
 
-            raise
+                new_container_id = _create_reply_container(
+                    http_client,
+                    user_id,
+                    access_token,
+                    comment["text"],
+                    parent_id,
+                )
+
+                item["container_id"] = str(new_container_id)
+                item["publish_started"] = True
+
+                state["replies"] = replies
+                _save_publish_state(
+                    client,
+                    job["id"],
+                    state,
+                )
+
+                try:
+                    reply_id = _publish_container(
+                        http_client,
+                        user_id,
+                        access_token,
+                        str(new_container_id),
+                    )
+                except RuntimeError as retry_exc:
+                    if _is_definitive_api_error(retry_exc):
+                        item["publish_started"] = False
+                        state["replies"] = replies
+                        _save_publish_state(
+                            client,
+                            job["id"],
+                            state,
+                        )
+                    raise
+
+            else:
+                if _is_definitive_api_error(exc):
+                    item["publish_started"] = False
+                    state["replies"] = replies
+
+                    _save_publish_state(
+                        client,
+                        job["id"],
+                        state,
+                    )
+
+                raise
 
         item["post_id"] = reply_id
         item["publish_started"] = False
 
         state["replies"] = replies
-
-        # Simpan setiap ID balasan segera setelah berhasil.
         reply_ids.append(reply_id)
-
         state["reply_ids"] = reply_ids
 
         _save_publish_state(
@@ -685,7 +925,6 @@ def publish_threads_job(
         threads_user_id = str(profile["id"])
 
         with httpx.Client(timeout=30.0) as http_client:
-            # 1. POSTINGAN UTAMA
             main_post_id, permalink = _publish_main_post(
                 client=client,
                 http_client=http_client,
@@ -695,7 +934,6 @@ def publish_threads_job(
                 access_token=access_token,
             )
 
-            # 2. LIMA BALASAN BERANTAI
             reply_ids = _publish_thread_replies(
                 client=client,
                 http_client=http_client,
