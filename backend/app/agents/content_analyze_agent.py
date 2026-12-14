@@ -1,6 +1,14 @@
 
 import json
+import re
+import html
+from datetime import datetime, timezone
+from urllib.parse import quote_plus
+from xml.etree import ElementTree
+
 from uuid import UUID
+
+import httpx
 
 from app.agents.task_helpers import (
     mark_task_done,
@@ -27,9 +35,19 @@ ALLOWED_FORMATS = {
     "video_design",
 }
 
+TREND_TIMEOUT = 12.0
+MAX_TREND_ITEMS = 8
+
+USER_AGENT = (
+    "Mozilla/5.0 (compatible; ShopeeAffiliateTrendResearch/1.0)"
+)
+
+
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
 
 def _to_dict(value) -> dict:
-    """Memastikan data yang diterima berbentuk dictionary."""
     if isinstance(value, dict):
         return value
 
@@ -44,12 +62,18 @@ def _to_dict(value) -> dict:
     return {}
 
 
-def _normalize_platform_strategy(data: dict) -> dict:
-    """
-    Memvalidasi struktur strategi untuk setiap platform.
-    Jika format tidak valid, gunakan format text sebagai fallback.
-    """
+def _clean_text(value, max_length=500) -> str:
+    if value is None:
+        return ""
 
+    text = html.unescape(str(value))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text[:max_length]
+
+
+def _normalize_platform_strategy(data: dict) -> dict:
     strategies = data.get("platform_strategy")
 
     if not isinstance(strategies, dict):
@@ -85,6 +109,16 @@ def _normalize_platform_strategy(data: dict) -> dict:
             "video_design",
         }
 
+        try:
+            slide_count = int(plan.get("slide_count") or 0)
+        except (TypeError, ValueError):
+            slide_count = 0
+
+        if content_format != "carousel":
+            slide_count = 0
+
+        slide_count = max(0, min(slide_count, 10))
+
         normalized[platform] = {
             "content_format": content_format,
             "content_angle": str(
@@ -101,11 +135,7 @@ def _normalize_platform_strategy(data: dict) -> dict:
             ).strip(),
             "design_required": design_required,
             "video_required": video_required,
-            "slide_count": (
-                int(plan.get("slide_count") or 0)
-                if content_format == "carousel"
-                else 0
-            ),
+            "slide_count": slide_count,
             "visual_direction": str(
                 plan.get("visual_direction") or ""
             ).strip(),
@@ -114,15 +144,8 @@ def _normalize_platform_strategy(data: dict) -> dict:
             ).strip(),
         }
 
-        if normalized[platform]["slide_count"] < 0:
-            normalized[platform]["slide_count"] = 0
-
-        if normalized[platform]["slide_count"] > 10:
-            normalized[platform]["slide_count"] = 10
-
     data["platform_strategy"] = normalized
 
-    # Ringkasan kebutuhan produksi untuk agent berikutnya.
     data["production_requirements"] = {
         "design_platforms": [
             platform
@@ -144,26 +167,515 @@ def _normalize_platform_strategy(data: dict) -> dict:
     return data
 
 
+# =========================================================
+# TREND KEYWORD GENERATION
+# =========================================================
+
+def _collect_product_keywords(
+    product_data: dict,
+    research_data: dict,
+) -> list[str]:
+    """
+    Mengambil kata kunci produk dan hasil riset.
+    Tidak meminta AI mengarang keyword tren.
+    """
+
+    keywords = []
+
+    product_fields = [
+        product_data.get("name"),
+        product_data.get("category"),
+    ]
+
+    for value in product_fields:
+        cleaned = _clean_text(value, 100)
+
+        if cleaned and cleaned.lower() not in {
+            item.lower() for item in keywords
+        }:
+            keywords.append(cleaned)
+
+    research_fields = [
+        research_data.get("product_category"),
+        research_data.get("category"),
+        research_data.get("main_keyword"),
+        research_data.get("primary_keyword"),
+        research_data.get("product_name"),
+    ]
+
+    for value in research_fields:
+        cleaned = _clean_text(value, 100)
+
+        if cleaned and cleaned.lower() not in {
+            item.lower() for item in keywords
+        }:
+            keywords.append(cleaned)
+
+    # Ambil keyword tambahan dari bagian riset yang tersedia.
+    for field in [
+        "keywords",
+        "related_keywords",
+        "search_keywords",
+    ]:
+        values = research_data.get(field)
+
+        if isinstance(values, list):
+            for value in values[:5]:
+                cleaned = _clean_text(value, 80)
+
+                if cleaned and cleaned.lower() not in {
+                    item.lower() for item in keywords
+                }:
+                    keywords.append(cleaned)
+
+    return keywords[:5]
+
+
+# =========================================================
+# RSS READER
+# =========================================================
+
+def _parse_rss(xml_content: str, source_name: str) -> list[dict]:
+    results = []
+
+    try:
+        root = ElementTree.fromstring(xml_content)
+    except ElementTree.ParseError:
+        return results
+
+    for item in root.findall(".//item")[:MAX_TREND_ITEMS]:
+        title = _clean_text(
+            item.findtext("title"),
+            250,
+        )
+
+        link = _clean_text(
+            item.findtext("link"),
+            1000,
+        )
+
+        description = _clean_text(
+            item.findtext("description"),
+            500,
+        )
+
+        published = _clean_text(
+            item.findtext("pubDate"),
+            100,
+        )
+
+        source_element = item.find("source")
+
+        source_title = (
+            _clean_text(source_element.text, 100)
+            if source_element is not None
+            else source_name
+        )
+
+        if not title:
+            continue
+
+        results.append({
+            "title": title,
+            "description": description,
+            "url": link,
+            "published_at": published,
+            "source": source_title or source_name,
+            "source_type": source_name,
+        })
+
+    return results
+
+
+# =========================================================
+# GOOGLE TRENDS RSS
+# =========================================================
+
+def _fetch_google_trends(
+    client: httpx.Client,
+    geo: str,
+    market: str,
+) -> list[dict]:
+    """
+    Mengambil daftar tren pencarian Google Trends.
+
+    ID = Indonesia.
+    US = sinyal pasar internasional sebagai proxy global,
+    bukan representasi seluruh negara di dunia.
+    """
+
+    url = (
+        "https://trends.google.com/trending/rss"
+        f"?geo={geo}"
+    )
+
+    try:
+        response = client.get(url)
+
+        if response.status_code != 200:
+            return []
+
+        items = _parse_rss(
+            response.text,
+            "Google Trends",
+        )
+
+        for item in items:
+            item["market"] = market
+            item["geo"] = geo
+
+        return items
+
+    except Exception:
+        return []
+
+
+# =========================================================
+# GOOGLE NEWS RSS
+# =========================================================
+
+def _fetch_google_news(
+    client: httpx.Client,
+    keyword: str,
+    market: str,
+) -> list[dict]:
+    """
+    Mencari artikel berita terbaru berdasarkan keyword.
+
+    Indonesia menggunakan bahasa Indonesia.
+    Global menggunakan pencarian bahasa Inggris.
+    """
+
+    if market == "Indonesia":
+        params = (
+            "hl=id&gl=ID&ceid=ID:id"
+        )
+    else:
+        params = (
+            "hl=en-US&gl=US&ceid=US:en"
+        )
+
+    query = quote_plus(keyword)
+
+    url = (
+        "https://news.google.com/rss/search"
+        f"?q={query}&{params}"
+    )
+
+    try:
+        response = client.get(url)
+
+        if response.status_code != 200:
+            return []
+
+        items = _parse_rss(
+            response.text,
+            "Google News",
+        )
+
+        for item in items:
+            item["market"] = market
+            item["keyword"] = keyword
+
+        return items
+
+    except Exception:
+        return []
+
+
+# =========================================================
+# TREND RESEARCH
+# =========================================================
+
+def collect_trend_data(
+    product_data: dict,
+    research_data: dict,
+) -> dict:
+    """
+    Mengumpulkan sinyal tren Indonesia dan global.
+
+    Sumber gratis:
+    - Google Trends RSS.
+    - Google News RSS.
+
+    Tidak mengklaim data X atau Threads jika tidak
+    benar-benar memiliki akses ke sumber tersebut.
+    """
+
+    keywords = _collect_product_keywords(
+        product_data,
+        research_data,
+    )
+
+    indonesia_trends = []
+    global_trends = []
+
+    collected_at = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    errors = []
+
+    try:
+        with httpx.Client(
+            timeout=TREND_TIMEOUT,
+            headers={
+                "User-Agent": USER_AGENT,
+            },
+            follow_redirects=True,
+        ) as client:
+
+            # Google Trends Indonesia.
+            indonesia_trends.extend(
+                _fetch_google_trends(
+                    client,
+                    "ID",
+                    "Indonesia",
+                )
+            )
+
+            # Google Trends pasar internasional.
+            global_trends.extend(
+                _fetch_google_trends(
+                    client,
+                    "US",
+                    "Global proxy - United States",
+                )
+            )
+
+            # Google News berdasarkan kata kunci produk.
+            for keyword in keywords[:3]:
+                indonesia_trends.extend(
+                    _fetch_google_news(
+                        client,
+                        keyword,
+                        "Indonesia",
+                    )
+                )
+
+                global_trends.extend(
+                    _fetch_google_news(
+                        client,
+                        keyword,
+                        "Global",
+                    )
+                )
+
+    except Exception as exc:
+        errors.append(
+            f"Pengumpulan data tren: {str(exc)[:200]}"
+        )
+
+    def deduplicate(items):
+        seen = set()
+        output = []
+
+        for item in items:
+            key = (
+                item.get("title", "")
+                .strip()
+                .lower()
+            )
+
+            if not key or key in seen:
+                continue
+
+            seen.add(key)
+            output.append(item)
+
+        return output[:30]
+
+    indonesia_trends = deduplicate(
+        indonesia_trends
+    )
+
+    global_trends = deduplicate(
+        global_trends
+    )
+
+    has_data = bool(
+        indonesia_trends or global_trends
+    )
+
+    return {
+        "collected_at": collected_at,
+        "keywords": keywords,
+        "data_available": has_data,
+        "indonesia": indonesia_trends,
+        "global": global_trends,
+        "source_status": {
+            "google_trends_indonesia": bool(
+                any(
+                    item.get("source_type") == "Google Trends"
+                    for item in indonesia_trends
+                )
+            ),
+            "google_trends_global_proxy": bool(
+                any(
+                    item.get("source_type") == "Google Trends"
+                    for item in global_trends
+                )
+            ),
+            "google_news_indonesia": bool(
+                any(
+                    item.get("source_type") == "Google News"
+                    for item in indonesia_trends
+                )
+            ),
+            "google_news_global": bool(
+                any(
+                    item.get("source_type") == "Google News"
+                    for item in global_trends
+                )
+            ),
+            "x_twitter": "not_connected",
+            "threads": "not_connected",
+        },
+        "limitations": (
+            "Google Trends US digunakan sebagai sinyal "
+            "pasar internasional, bukan representasi seluruh "
+            "negara. Google News menunjukkan artikel yang "
+            "terindeks, bukan jumlah likes atau komentar "
+            "media sosial. Data X dan Threads belum diambil."
+        ),
+        "errors": errors,
+    }
+
+
+# =========================================================
+# TREND OUTPUT NORMALIZATION
+# =========================================================
+
+def _normalize_trend_analysis(
+    content_data: dict,
+    collected_trends: dict,
+) -> dict:
+    trend = content_data.get("trend_analysis")
+
+    if not isinstance(trend, dict):
+        trend = {}
+
+    indonesia_data = collected_trends.get(
+        "indonesia",
+        [],
+    )
+
+    global_data = collected_trends.get(
+        "global",
+        [],
+    )
+
+    trend["trend_data_available"] = bool(
+        indonesia_data or global_data
+    )
+
+    trend["indonesia_trends"] = (
+        trend.get("indonesia_trends")
+        if isinstance(
+            trend.get("indonesia_trends"),
+            list,
+        )
+        else []
+    )
+
+    trend["global_trends"] = (
+        trend.get("global_trends")
+        if isinstance(
+            trend.get("global_trends"),
+            list,
+        )
+        else []
+    )
+
+    trend["cross_market_comparison"] = (
+        trend.get("cross_market_comparison")
+        or ""
+    )
+
+    trend["trending_topics"] = (
+        trend.get("trending_topics")
+        if isinstance(
+            trend.get("trending_topics"),
+            list,
+        )
+        else []
+    )
+
+    trend["viral_content_patterns"] = (
+        trend.get("viral_content_patterns")
+        if isinstance(
+            trend.get("viral_content_patterns"),
+            list,
+        )
+        else []
+    )
+
+    trend["evergreen_topics"] = (
+        trend.get("evergreen_topics")
+        if isinstance(
+            trend.get("evergreen_topics"),
+            list,
+        )
+        else []
+    )
+
+    trend["trend_limitations"] = (
+        collected_trends.get("limitations", "")
+    )
+
+    trend["trend_sources"] = {
+        "collected_at": collected_trends.get(
+            "collected_at"
+        ),
+        "keywords": collected_trends.get(
+            "keywords",
+            [],
+        ),
+        "source_status": collected_trends.get(
+            "source_status",
+            {},
+        ),
+        "indonesia": indonesia_data,
+        "global": global_data,
+        "errors": collected_trends.get(
+            "errors",
+            [],
+        ),
+    }
+
+    content_data["trend_analysis"] = trend
+
+    return content_data
+
+
+# =========================================================
+# CONTENT ANALYZE AGENT
+# =========================================================
+
 def run_content_analyze_agent(
     run_id: UUID,
     revision_context: dict | None = None,
 ) -> dict:
     """
     Content Analyze Agent:
+
     1. Membaca hasil Research Agent.
-    2. Menganalisis target audiens dan peluang konten.
-    3. Menentukan strategi masing-masing platform.
-    4. Menentukan format teks, gambar, carousel, video,
-       atau kombinasi video dan desain.
-    5. Menyimpan hasil ke agent_tasks.
-    6. Mendukung revisi berdasarkan Quality Agent.
+    2. Mengumpulkan tren Indonesia dan global.
+    3. Menganalisis peluang konten.
+    4. Menentukan strategi masing-masing platform.
+    5. Menentukan kebutuhan desain dan video.
+    6. Menyimpan hasil analisis.
+    7. Mendukung revisi Quality Agent.
     """
 
     client = db()
     task_id = None
 
     try:
-        # Ambil data agent run dan produk.
+        # -------------------------------------------------
+        # AMBIL AGENT RUN
+        # -------------------------------------------------
+
         run_response = (
             client.table("agent_runs")
             .select("id, product_id")
@@ -185,7 +697,10 @@ def run_content_analyze_agent(
                 "Product ID tidak ditemukan pada agent run."
             )
 
-        # Ambil hasil Research Agent.
+        # -------------------------------------------------
+        # AMBIL RESEARCH
+        # -------------------------------------------------
+
         research_response = (
             client.table("agent_tasks")
             .select("*")
@@ -210,7 +725,10 @@ def run_content_analyze_agent(
                 "Hasil Research Agent kosong atau tidak valid."
             )
 
-        # Ambil informasi produk.
+        # -------------------------------------------------
+        # AMBIL PRODUK
+        # -------------------------------------------------
+
         product_response = (
             client.table("products")
             .select("*")
@@ -226,7 +744,10 @@ def run_content_analyze_agent(
 
         product_data = product_response.data[0]
 
-        # Ambil task Content Analyze.
+        # -------------------------------------------------
+        # AMBIL TASK CONTENT ANALYZE
+        # -------------------------------------------------
+
         task_response = (
             client.table("agent_tasks")
             .select("*")
@@ -252,20 +773,43 @@ def run_content_analyze_agent(
             "content_analyze",
         )
 
+        # -------------------------------------------------
+        # KUMPULKAN DATA TREN AKTUAL
+        # -------------------------------------------------
+
+        collected_trends = collect_trend_data(
+            product_data,
+            research_data,
+        )
+
         revision_text = (
             json.dumps(
                 revision_context,
                 ensure_ascii=False,
             )
             if revision_context
-            else "Tidak ada instruksi revisi. "
-                 "Buat analisis strategi konten awal."
+            else (
+                "Tidak ada instruksi revisi. "
+                "Buat analisis strategi konten awal."
+            )
         )
+
+        trend_evidence = json.dumps(
+            collected_trends,
+            ensure_ascii=False,
+            default=str,
+        )
+
+        # -------------------------------------------------
+        # PROMPT GEMINI
+        # -------------------------------------------------
 
         prompt = f"""
 Kamu adalah Content Analyze Agent profesional
-yang bertugas menentukan strategi konten Shopee Affiliate
-untuk setiap platform media sosial.
+untuk sistem Shopee Affiliate Automation.
+
+Tugasmu adalah menganalisis produk, tren Indonesia,
+tren internasional, dan peluang konten media sosial.
 
 DATA PRODUK:
 {json.dumps(product_data, ensure_ascii=False, default=str)}
@@ -273,16 +817,96 @@ DATA PRODUK:
 HASIL RESEARCH AGENT:
 {json.dumps(research_data, ensure_ascii=False, default=str)}
 
+DATA TREN AKTUAL YANG DIKUMPULKAN:
+{trend_evidence}
+
 INSTRUKSI REVISI QUALITY AGENT:
 {revision_text}
 
-TUJUAN UTAMA:
-Analisis produk dan hasil riset, lalu tentukan strategi konten
-yang paling sesuai untuk SETIAP platform secara independen.
+==================================================
+A. ANALISIS PRODUK
+==================================================
 
-Jangan menyamakan strategi semua platform.
+Analisis:
+- kategori produk,
+- nilai utama produk,
+- target audiens,
+- masalah pembeli,
+- peluang konten.
 
-PLATFORM YANG HARUS DIANALISIS:
+Jangan mengarang spesifikasi produk.
+
+==================================================
+B. TREND RESEARCH INDONESIA DAN GLOBAL
+==================================================
+
+Gunakan data tren aktual yang diberikan.
+
+Analisis secara terpisah:
+
+1. INDONESIA
+- Topik yang muncul dalam Google Trends.
+- Berita atau artikel yang relevan.
+- Kata kunci yang memiliki keterkaitan dengan produk.
+- Peluang topik untuk audiens Indonesia.
+
+2. GLOBAL
+- Tren pasar internasional.
+- Topik dan berita yang relevan.
+- Ide yang berpotensi diadaptasi untuk Indonesia.
+- Perbedaan kebutuhan pasar global dan Indonesia.
+
+3. PERBANDINGAN
+- Apakah tren Indonesia dan global memiliki kesamaan?
+- Apakah tren global relevan untuk pasar Indonesia?
+- Tren mana yang lebih cocok untuk produk ini?
+- Mana yang hanya cocok dijadikan inspirasi?
+
+ATURAN PENTING:
+
+- Jangan mengarang jumlah pencarian.
+- Jangan mengarang jumlah likes, views, komentar,
+  engagement, atau jumlah postingan.
+- Jangan mengklaim sebuah topik viral tanpa bukti.
+- Google News bukan bukti bahwa sebuah postingan viral.
+- Google Trends merupakan sinyal pencarian,
+  bukan bukti popularitas media sosial.
+- Google Trends US adalah proxy internasional,
+  bukan representasi seluruh dunia.
+- Jika data tidak tersedia, nyatakan dengan jelas.
+- Bedakan tren aktual, indikasi tren, dan ide evergreen.
+- Jangan menyebut hasil pencarian berita sebagai tweet.
+- Jangan mengarang postingan X atau Threads.
+- Jangan menganggap berita lama sebagai tren terkini.
+
+Buat rekomendasi berdasarkan bukti yang tersedia,
+bukan asumsi.
+
+==================================================
+C. POLA KONTEN POPULER
+==================================================
+
+Berdasarkan pola konten yang dapat disimpulkan
+dari topik dan sumber yang tersedia, berikan inspirasi:
+
+- storytelling,
+- pengalaman sehari-hari,
+- tips praktis,
+- problem-solution,
+- perbandingan,
+- edukasi ringan,
+- pertanyaan yang mengundang diskusi.
+
+Jangan mengklaim pola tersebut sedang viral
+jika tidak ada data interaksi yang mendukung.
+
+==================================================
+D. STRATEGI PLATFORM
+==================================================
+
+Analisis setiap platform secara independen.
+
+PLATFORM:
 
 1. Threads
 2. Instagram Feed
@@ -290,78 +914,54 @@ PLATFORM YANG HARUS DIANALISIS:
 4. Instagram Reels
 5. Facebook
 
-PILIHAN FORMAT KONTEN:
+FORMAT:
 
-- text:
-  Konten berbasis tulisan tanpa membutuhkan gambar atau video.
+- text
+- image
+- carousel
+- video
+- video_design
 
-- image:
-  Konten dengan satu desain visual.
+PILIHAN FORMAT:
 
-- carousel:
-  Konten beberapa slide dengan alur cerita atau informasi.
+Threads:
+Utamakan storytelling percakapan yang natural.
 
-- video:
-  Konten video tanpa kebutuhan desain visual terpisah.
+Instagram Feed:
+Pilih image, carousel, atau video_design.
 
-- video_design:
-  Konten video yang juga membutuhkan desain visual pendukung,
-  misalnya cover atau materi visual tambahan.
+Instagram Story:
+Pilih image atau video_design.
 
-ATURAN PEMILIHAN FORMAT:
+Instagram Reels:
+Pilih video atau video_design.
 
-1. Pilih format berdasarkan karakter produk, target audiens,
-   kompleksitas informasi, dan kecocokan platform.
+Facebook:
+Bebas memilih format yang paling sesuai.
 
-2. Threads dapat memilih text sebagai format utama.
-   Utamakan storytelling percakapan yang terasa natural.
+Jangan memilih video jika tidak diperlukan.
+Jangan memilih carousel hanya untuk memperbanyak slide.
+Jangan memaksakan desain jika teks sudah cukup.
 
-3. Instagram Feed dapat memilih image, carousel, atau video_design.
+==================================================
+E. STRATEGI THREADS
+==================================================
 
-4. Instagram Story dapat memilih image atau video_design.
-   Pertimbangkan kebutuhan beberapa slide pendek.
+Threads harus menggunakan storytelling berantai:
 
-5. Instagram Reels dapat memilih video atau video_design.
-
-6. Facebook dapat memilih text, image, carousel, video,
-   atau video_design.
-
-7. Jangan memilih video jika produk tidak membutuhkan
-   demonstrasi visual atau tidak ada bahan yang cukup.
-
-8. Jangan memilih carousel hanya untuk memperbanyak slide.
-   Setiap slide harus memiliki fungsi dalam alur konten.
-
-9. Jangan memilih desain atau video jika format teks
-   sudah cukup efektif.
-
-10. Jangan mengarang fitur, manfaat, spesifikasi,
-    harga, diskon, stok, atau pengalaman penggunaan produk.
-
-ANALISIS TREN:
-
-- Identifikasi tren hanya jika terdapat bukti atau sinyal
-  aktual dalam data Research Agent.
-- Jika tidak tersedia, tulis bahwa data tren aktual
-  belum tersedia.
-- Jangan menyatakan produk sedang viral atau trending
-  tanpa bukti.
-- Boleh memberikan rekomendasi sudut konten evergreen.
-- Pisahkan fakta tren dari ide kreatif.
-
-STRATEGI THREADS:
-
-Threads harus menggunakan storytelling berantai dengan:
 - Satu status utama.
 - Lima komentar lanjutan.
 - Komentar kelima berisi CTA dan link affiliate.
-- Cerita harus saling terhubung, tidak terasa seperti
-  enam iklan terpisah.
-- Copywriter akan menulis keseluruhan rangkaian tersebut.
+- Cerita harus saling terhubung.
+- Jangan membuat enam iklan terpisah.
 
-STRATEGI COPYWRITER:
+Copywriter akan menulis keseluruhan rangkaian.
 
-Berikan arahan spesifik kepada Copywriter untuk setiap platform:
+==================================================
+F. STRATEGI COPYWRITER
+==================================================
+
+Berikan arahan:
 - target audiens,
 - sudut cerita,
 - hook,
@@ -369,31 +969,41 @@ Berikan arahan spesifik kepada Copywriter untuk setiap platform:
 - gaya bahasa,
 - CTA,
 - fakta produk yang boleh digunakan,
-- hal yang harus dihindari.
+- klaim yang harus dihindari.
 
-STRATEGI DESIGN:
+Gunakan tren hanya jika relevan dengan produk.
 
-Jika design_required bernilai true, berikan:
+==================================================
+G. STRATEGI DESIGN
+==================================================
+
+Jika membutuhkan desain, berikan:
 - visual direction,
 - konsep desain,
 - mood,
 - komposisi,
-- jumlah slide jika carousel,
+- jumlah slide,
 - pesan utama visual.
 
-STRATEGI VIDEO:
+==================================================
+H. STRATEGI VIDEO
+==================================================
 
-Jika video_required bernilai true, berikan:
+Jika membutuhkan video, berikan:
 - konsep video,
 - hook tiga detik,
 - urutan adegan,
 - arahan visual,
-- durasi rekomendasi,
+- durasi rekomendasi 15 sampai 20 detik,
 - soft CTA.
 
-OUTPUT HARUS BERUPA JSON VALID TANPA MARKDOWN.
+==================================================
+OUTPUT JSON
+==================================================
 
-Gunakan struktur berikut:
+Output harus JSON valid tanpa Markdown.
+
+Gunakan struktur:
 
 {{
   "product_analysis": {{
@@ -406,8 +1016,13 @@ Gunakan struktur berikut:
   }},
   "trend_analysis": {{
     "trend_data_available": false,
-    "trend_signals": [],
+    "indonesia_trends": [],
+    "global_trends": [],
+    "cross_market_comparison": "",
+    "trending_topics": [],
+    "viral_content_patterns": [],
     "evergreen_topics": [],
+    "trend_signals": [],
     "trend_limitations": ""
   }},
   "overall_recommendation": {{
@@ -485,34 +1100,48 @@ Gunakan struktur berikut:
     "main_concept": "",
     "hook_3s": "",
     "scene_sequence": [],
-    "recommended_duration_seconds": 0,
+    "recommended_duration_seconds": 17,
     "visual_direction": "",
     "soft_cta": ""
   }}
 }}
 
 PENTING:
-- Nilai content_format harus salah satu:
+
+- Semua platform harus memiliki strategi sendiri.
+- content_format harus salah satu dari:
   text, image, carousel, video, video_design.
-- Setiap platform harus mempunyai strategi sendiri.
-- Jika format bukan carousel, slide_count harus 0.
-- Jangan mengisi brief video sebagai kewajiban jika tidak ada
-  platform yang membutuhkan video.
-- Semua rekomendasi harus sesuai fakta hasil riset.
+- Jika bukan carousel, slide_count harus 0.
+- Jangan mengisi brief video sebagai kewajiban jika
+  tidak ada platform yang membutuhkan video.
+- Durasi video harus 15 sampai 20 detik.
+- Jangan mengarang fakta produk.
+- Jangan mengarang data tren.
+- Jangan mengarang engagement media sosial.
+- Gunakan tren Indonesia dan global secara terpisah.
+- Rekomendasi konten harus relevan dengan produk.
 """
 
         system_instruction = """
-Kamu adalah analis strategi konten media sosial.
-Kamu harus berpikir berdasarkan data produk dan hasil riset,
-bukan asumsi tren atau klaim pemasaran.
+Kamu adalah analis strategi konten dan trend researcher.
+
+Prioritaskan bukti aktual dari data sumber yang diberikan.
+
+Jangan mengarang tren, popularitas, engagement,
+jumlah pencarian, atau aktivitas media sosial.
+
+Bedakan fakta, indikasi, dan rekomendasi kreatif.
+
+Analisis pasar Indonesia dan internasional secara terpisah.
 
 Tentukan strategi setiap platform secara independen.
-Jangan memaksakan gambar, carousel, atau video.
-Utamakan kecocokan format, kualitas storytelling,
-dan kejujuran informasi produk.
 
-Output hanya JSON valid tanpa markdown.
+Output hanya JSON valid tanpa Markdown.
 """
+
+        # -------------------------------------------------
+        # GENERATE ANALYSIS
+        # -------------------------------------------------
 
         content_data = generate_json(
             prompt=prompt,
@@ -524,11 +1153,23 @@ Output hanya JSON valid tanpa markdown.
                 "Output Content Analyze harus berupa objek JSON."
             )
 
+        # -------------------------------------------------
+        # NORMALISASI HASIL
+        # -------------------------------------------------
+
         content_data = _normalize_platform_strategy(
             content_data
         )
 
-        # Simpan hasil analisis.
+        content_data = _normalize_trend_analysis(
+            content_data,
+            collected_trends,
+        )
+
+        # -------------------------------------------------
+        # SIMPAN HASIL
+        # -------------------------------------------------
+
         mark_task_done(
             client,
             task_id,
