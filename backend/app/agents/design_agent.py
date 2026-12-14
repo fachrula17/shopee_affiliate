@@ -29,6 +29,12 @@ DEFAULT_ASPECT_RATIOS = {
     "threads": "1:1",
 }
 
+DESIGN_FORMATS = {
+    "image",
+    "carousel",
+    "video_design",
+}
+
 HEX_COLOR_RE = re.compile(
     r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
 )
@@ -41,6 +47,186 @@ PILLOW_COLORS = {
     "food": ["#493629", "#96714D", "#D9B982", "#F5E9D3"],
     "default": ["#263746", "#526B7B", "#C9BDAA", "#F2EEE7"],
 }
+
+
+# ============================================================
+# PRODUCTION REQUIREMENTS
+# ============================================================
+
+def _normalize_platform_key(value: str) -> str | None:
+    value = str(value or "").strip().lower()
+
+    aliases = {
+        "fb": "facebook",
+        "facebook_reels": "facebook",
+        "instagram_story": "instagram",
+        "instagram_reels": "instagram",
+        "ig": "instagram",
+        "threads": "threads",
+    }
+
+    value = aliases.get(value, value)
+
+    return value if value in PLATFORMS else None
+
+
+def _get_platform_strategy(
+    client,
+    run_id: UUID,
+) -> dict:
+    response = (
+        client.table("agent_tasks")
+        .select("status, output_data")
+        .eq("run_id", str(run_id))
+        .eq("agent_name", "content_analyze")
+        .limit(1)
+        .execute()
+    )
+
+    rows = response.data or []
+
+    if not rows:
+        raise RuntimeError(
+            "Content Analyze task tidak ditemukan."
+        )
+
+    task = rows[0]
+
+    if task.get("status") != "done":
+        raise RuntimeError(
+            "Content Analyze Agent belum selesai."
+        )
+
+    output_data = task.get("output_data") or {}
+
+    if not isinstance(output_data, dict):
+        raise RuntimeError(
+            "Output Content Analyze harus berupa JSON object."
+        )
+
+    strategy = output_data.get("platform_strategy")
+
+    if not isinstance(strategy, dict) or not strategy:
+        raise RuntimeError(
+            "platform_strategy dari Content Analyze tidak tersedia."
+        )
+
+    return strategy
+
+
+def _get_required_design_platforms(
+    client,
+    run_id: UUID,
+) -> list[str]:
+    strategy = _get_platform_strategy(
+        client,
+        run_id,
+    )
+
+    required = []
+
+    for raw_platform, config in strategy.items():
+        platform = _normalize_platform_key(raw_platform)
+
+        if not platform or not isinstance(config, dict):
+            continue
+
+        content_format = str(
+            config.get("content_format") or ""
+        ).strip().lower()
+
+        if content_format in DESIGN_FORMATS:
+            if platform not in required:
+                required.append(platform)
+
+    return [
+        platform
+        for platform in PLATFORMS
+        if platform in required
+    ]
+
+
+def _get_existing_ready_asset(
+    client,
+    run_id: UUID,
+    platform: str,
+) -> dict | None:
+    response = (
+        client.table("image_assets")
+        .select("*")
+        .eq("run_id", str(run_id))
+        .eq("platform", platform)
+        .eq("status", "ready")
+        .execute()
+    )
+
+    for asset in response.data or []:
+        if asset.get("image_path"):
+            return asset
+
+    return None
+
+
+def _get_existing_asset(
+    client,
+    run_id: UUID,
+    platform: str,
+) -> dict | None:
+    response = (
+        client.table("image_assets")
+        .select("*")
+        .eq("run_id", str(run_id))
+        .eq("platform", platform)
+        .execute()
+    )
+
+    rows = response.data or []
+
+    if not rows:
+        return None
+
+    # Prioritaskan aset ready dengan image_path.
+    for asset in rows:
+        if (
+            asset.get("status") == "ready"
+            and asset.get("image_path")
+        ):
+            return asset
+
+    return rows[0]
+
+
+def _get_revision_platforms(
+    revision_context: dict | None,
+) -> set[str]:
+    """
+    Mengambil platform yang disebutkan dalam instruksi revisi.
+
+    Jika Quality Agent tidak menyebut platform secara jelas,
+    semua platform desain yang diwajibkan akan diregenerasi.
+    """
+
+    if not isinstance(revision_context, dict):
+        return set()
+
+    sections = revision_context.get(
+        "affected_sections",
+        [],
+    )
+
+    if not isinstance(sections, list):
+        return set()
+
+    result = set()
+
+    for section in sections:
+        value = str(section or "").lower()
+
+        for platform in PLATFORMS:
+            if platform in value:
+                result.add(platform)
+
+    return result
 
 
 # ============================================================
@@ -101,7 +287,6 @@ def _validate_image_bytes(
             f"{label} bukan gambar JPEG, PNG, WEBP, atau GIF yang valid."
         )
 
-    # Pastikan Pillow benar-benar dapat membacanya.
     from PIL import Image
     from io import BytesIO
 
@@ -124,11 +309,6 @@ def _find_platform_content(
     copywriter_data: dict,
     platform_key: str,
 ) -> dict:
-    """
-    Mengambil konten platform dari beberapa kemungkinan
-    struktur output Copywriter Agent.
-    """
-
     aliases = {
         "facebook": ("facebook", "fb"),
         "instagram": (
@@ -145,7 +325,6 @@ def _find_platform_content(
         if isinstance(value, dict):
             return value
 
-    # Mendukung struktur bertingkat.
     for container_key in (
         "platforms",
         "content",
@@ -171,13 +350,6 @@ def _extract_copywriting(
     platform_key: str,
     product_name: str,
 ) -> tuple[str, str]:
-    """
-    Mengambil copywriting yang sudah dibuat Copywriter Agent.
-
-    Tidak mengambil CTA, harga, atau klaim produk.
-    Tidak membuat klaim baru.
-    """
-
     content = _find_platform_content(
         copywriter_data,
         platform_key,
@@ -201,8 +373,6 @@ def _extract_copywriting(
         or ""
     ).strip()
 
-    # Jika tidak ada headline khusus, gunakan kalimat pertama
-    # dari caption yang sudah dibuat Copywriter.
     if not headline and caption:
         sentences = re.split(
             r"(?<=[.!?])\s+",
@@ -214,11 +384,9 @@ def _extract_copywriting(
         if len(sentences) > 1 and not supporting:
             supporting = sentences[1].strip()
 
-    # Nama produk boleh digunakan sebagai judul netral.
     if not headline:
         headline = product_name
 
-    # Batasi panjang copywriting.
     headline = " ".join(headline.split())[:85]
     supporting = " ".join(supporting.split())[:120]
 
@@ -374,12 +542,6 @@ def _build_pillow_blueprint(
     category: str,
     copywriter_data: dict,
 ) -> dict:
-    """
-    Blueprint lokal ketika generate_json gagal.
-
-    Tidak membutuhkan Gemini API.
-    """
-
     category_lower = str(category or "").lower()
 
     if any(
@@ -410,22 +572,11 @@ def _build_pillow_blueprint(
     else:
         palette_key = "default"
 
-    headlines = {
-        "facebook": "Pilihan menarik untuk keseharian",
-        "instagram": "A little detail, a better day",
-        "threads": "Hal sederhana yang menarik perhatian",
-    }
-
     headline, supporting = _extract_copywriting(
         copywriter_data,
         platform_key,
         product_name,
     )
-
-    # Gunakan headline dari Copywriter jika tersedia.
-    # Fallback ke nama produk yang netral.
-    if not headline:
-        headline = headlines[platform_key]
 
     return {
         "aspect_ratio": DEFAULT_ASPECT_RATIOS[platform_key],
@@ -736,7 +887,121 @@ def run_design_agent(
             )
 
         # ----------------------------------------------------
-        # 4. HISTORY
+        # 4. PRODUCTION REQUIREMENTS
+        # ----------------------------------------------------
+
+        required_platforms = _get_required_design_platforms(
+            client,
+            run_id,
+        )
+
+        if not required_platforms:
+            output_data = {
+                "required_platforms": [],
+                "generated_platforms": [],
+                "reused_platforms": [],
+                "saved_assets": [],
+                "message": (
+                    "Tidak ada platform yang membutuhkan desain "
+                    "berdasarkan production_requirements."
+                ),
+            }
+
+            mark_task_done(
+                client,
+                design_task_id,
+                output_data,
+            )
+
+            return {
+                "agent_name": "design",
+                "status": "done",
+                "output_data": output_data,
+                "saved_assets": [],
+            }
+
+        print(
+            "Design requirements: "
+            f"{required_platforms}"
+        )
+
+        # ----------------------------------------------------
+        # 5. CEK ASET YANG SUDAH READY
+        # ----------------------------------------------------
+
+        existing_ready_assets = {}
+        assets_to_generate = []
+
+        revision_platforms = _get_revision_platforms(
+            revision_context
+        )
+
+        force_regenerate_all = bool(
+            revision_context and not revision_platforms
+        )
+
+        for platform_key in required_platforms:
+            platform = PLATFORM_MAPPING[platform_key]
+
+            existing_asset = _get_existing_ready_asset(
+                client,
+                run_id,
+                platform,
+            )
+
+            should_regenerate = (
+                force_regenerate_all
+                or platform_key in revision_platforms
+            )
+
+            if existing_asset and not should_regenerate:
+                existing_ready_assets[platform_key] = (
+                    existing_asset
+                )
+                print(
+                    f"Reuse design asset: {platform}"
+                )
+            else:
+                assets_to_generate.append(platform_key)
+
+        saved_assets = list(
+            existing_ready_assets.values()
+        )
+
+        if not assets_to_generate:
+            output_data = {
+                "required_platforms": required_platforms,
+                "generated_platforms": [],
+                "reused_platforms": list(
+                    existing_ready_assets.keys()
+                ),
+                "saved_assets": saved_assets,
+                "message": (
+                    "Semua desain yang diwajibkan sudah tersedia "
+                    "dan berstatus ready. Tidak perlu generate ulang."
+                ),
+            }
+
+            mark_task_done(
+                client,
+                design_task_id,
+                output_data,
+            )
+
+            return {
+                "agent_name": "design",
+                "status": "done",
+                "output_data": output_data,
+                "saved_assets": saved_assets,
+            }
+
+        print(
+            "Platform yang perlu dibuat: "
+            f"{assets_to_generate}"
+        )
+
+        # ----------------------------------------------------
+        # 6. HISTORY
         # ----------------------------------------------------
 
         previous_concepts = _extract_recent_concepts(
@@ -745,7 +1010,7 @@ def run_design_agent(
         )
 
         # ----------------------------------------------------
-        # 5. PRODUCT IMAGE REFERENCE
+        # 7. PRODUCT IMAGE REFERENCE
         # ----------------------------------------------------
 
         image_ref = resolve_product_image_reference(
@@ -783,18 +1048,36 @@ def run_design_agent(
         )
 
         # ----------------------------------------------------
-        # 6. GENERATE BLUEPRINT
+        # 8. GENERATE BLUEPRINT HANYA UNTUK YANG DIPERLUKAN
         # ----------------------------------------------------
 
         revision_instruction = _build_revision_instruction(
             revision_context
         )
 
+        blueprint_schema = {}
+
+        for platform_key in assets_to_generate:
+            blueprint_schema[platform_key] = {
+                "aspect_ratio": DEFAULT_ASPECT_RATIOS[platform_key],
+                "creative_concept": "",
+                "visual_style": "",
+                "object_composition": "",
+                "background_direction": "",
+                "lighting": "",
+                "camera_angle": "",
+                "dominant_colors": [
+                    "#263746",
+                    "#526B7B",
+                ],
+                "image_generation_prompt": "",
+            }
+
         prompt = f"""
 Kamu adalah Creative Art Director untuk kampanye produk.
 
-Buat tiga blueprint visual yang berbeda untuk Facebook,
-Instagram, dan Threads.
+Buat blueprint visual hanya untuk platform berikut:
+{json.dumps(assets_to_generate, ensure_ascii=False)}
 
 DATA PRODUK:
 {json.dumps(product_details, ensure_ascii=False)}
@@ -812,6 +1095,7 @@ REVISI:
 {revision_instruction}
 
 Buat desain modern, elegan, dan sesuai karakter kategori produk.
+Hindari konsep generik dan variasikan komposisi visual.
 
 Jangan mengarang fakta, fitur, bahan, ukuran, atau manfaat produk.
 Jangan meminta gambar AI menambahkan teks atau CTA.
@@ -826,46 +1110,13 @@ Setiap blueprint harus memiliki konsep, gaya visual,
 komposisi, background, lighting, camera angle,
 dominant_colors, dan image_generation_prompt.
 
-Keluarkan JSON valid dengan struktur:
+Keluarkan JSON valid dengan struktur berikut.
+Gunakan hanya key yang diminta:
 
-{{
-  "facebook": {{
-    "aspect_ratio": "1:1",
-    "creative_concept": "",
-    "visual_style": "",
-    "object_composition": "",
-    "background_direction": "",
-    "lighting": "",
-    "camera_angle": "",
-    "dominant_colors": ["#263746", "#526B7B"],
-    "image_generation_prompt": ""
-  }},
-  "instagram": {{
-    "aspect_ratio": "9:16",
-    "creative_concept": "",
-    "visual_style": "",
-    "object_composition": "",
-    "background_direction": "",
-    "lighting": "",
-    "camera_angle": "",
-    "dominant_colors": ["#263746", "#526B7B"],
-    "image_generation_prompt": ""
-  }},
-  "threads": {{
-    "aspect_ratio": "1:1",
-    "creative_concept": "",
-    "visual_style": "",
-    "object_composition": "",
-    "background_direction": "",
-    "lighting": "",
-    "camera_angle": "",
-    "dominant_colors": ["#263746", "#526B7B"],
-    "image_generation_prompt": ""
-  }}
-}}
+{json.dumps(blueprint_schema, ensure_ascii=False, indent=2)}
 """
 
-        design_data = None
+        design_data = {}
         blueprint_provider = "gemini"
 
         try:
@@ -884,7 +1135,7 @@ Keluarkan JSON valid dengan struktur:
                     "Blueprint AI bukan JSON object."
                 )
 
-            for platform_key in PLATFORMS:
+            for platform_key in assets_to_generate:
                 if not isinstance(
                     design_data.get(platform_key),
                     dict,
@@ -909,7 +1160,7 @@ Keluarkan JSON valid dengan struktur:
 
             design_data = {}
 
-            for platform_key in PLATFORMS:
+            for platform_key in assets_to_generate:
                 design_data[platform_key] = (
                     _build_pillow_blueprint(
                         platform_key=platform_key,
@@ -920,15 +1171,15 @@ Keluarkan JSON valid dengan struktur:
                 )
 
         # ----------------------------------------------------
-        # 7. GENERATE / PILLOW FALLBACK
+        # 9. GENERATE / PILLOW FALLBACK
         # ----------------------------------------------------
 
-        saved_assets = []
+        generated_platforms = []
 
-        for key, platform in PLATFORM_MAPPING.items():
+        for key in assets_to_generate:
+            platform = PLATFORM_MAPPING[key]
             blueprint = design_data[key]
 
-            # Copywriting dari Copywriter Agent.
             headline, supporting = _extract_copywriting(
                 copywriter_data,
                 key,
@@ -943,8 +1194,6 @@ Keluarkan JSON valid dengan struktur:
             generated_image_bytes = None
             visual_source = "pillow_generated"
 
-            # Jika blueprint lokal dipakai karena Gemini gagal,
-            # langsung gunakan Pillow tanpa mencoba image API.
             if blueprint_provider == "gemini":
                 try:
                     print(
@@ -994,7 +1243,7 @@ Keluarkan JSON valid dengan struktur:
             )
 
             # ------------------------------------------------
-            # 8. SAVE IMAGE ASSET
+            # 10. SAVE IMAGE ASSET
             # ------------------------------------------------
 
             ai_summary = (
@@ -1018,18 +1267,14 @@ Keluarkan JSON valid dengan struktur:
                 "status": "draft",
             }
 
-            existing_response = (
-                client.table("image_assets")
-                .select("id")
-                .eq("run_id", str(run_id))
-                .eq("platform", platform)
-                .execute()
+            existing_asset = _get_existing_asset(
+                client,
+                run_id,
+                platform,
             )
 
-            existing_assets = existing_response.data or []
-
-            if existing_assets:
-                asset_id = existing_assets[0]["id"]
+            if existing_asset:
+                asset_id = existing_asset["id"]
 
                 client.table("image_assets").update(
                     asset_payload
@@ -1055,7 +1300,7 @@ Keluarkan JSON valid dengan struktur:
                 )
 
             # ------------------------------------------------
-            # 9. RENDER FINAL IMAGE
+            # 11. RENDER FINAL IMAGE
             # ------------------------------------------------
 
             local_path = render_design(
@@ -1075,7 +1320,7 @@ Keluarkan JSON valid dengan struktur:
                 )
 
             # ------------------------------------------------
-            # 10. UPLOAD STORAGE
+            # 12. UPLOAD STORAGE
             # ------------------------------------------------
 
             storage_path = upload_image(
@@ -1089,7 +1334,7 @@ Keluarkan JSON valid dengan struktur:
                 )
 
             # ------------------------------------------------
-            # 11. GET UPDATED ASSET
+            # 13. GET UPDATED ASSET
             # ------------------------------------------------
 
             updated_asset = (
@@ -1109,6 +1354,8 @@ Keluarkan JSON valid dengan struktur:
                 updated_asset.data
             )
 
+            generated_platforms.append(key)
+
             print(
                 f"Design selesai: {platform} | "
                 f"source={visual_source} | "
@@ -1116,42 +1363,62 @@ Keluarkan JSON valid dengan struktur:
             )
 
         # ----------------------------------------------------
-        # 12. VALIDATE ASSETS
+        # 14. VALIDATE ASSETS
         # ----------------------------------------------------
-
-        expected_platforms = set(
-            PLATFORM_MAPPING.values()
-        )
 
         completed_platforms = {
             asset.get("platform")
             for asset in saved_assets
         }
 
-        if completed_platforms != expected_platforms:
+        expected_platforms = {
+            PLATFORM_MAPPING[key]
+            for key in required_platforms
+        }
+
+        if not expected_platforms.issubset(
+            completed_platforms
+        ):
+            missing = (
+                expected_platforms - completed_platforms
+            )
+
             raise RuntimeError(
-                "Aset desain tidak lengkap."
+                "Aset desain belum lengkap: "
+                f"{sorted(missing)}"
             )
 
         # ----------------------------------------------------
-        # 13. COMPLETE TASK
+        # 15. COMPLETE TASK
         # ----------------------------------------------------
+
+        output_data = {
+            "required_platforms": required_platforms,
+            "generated_platforms": generated_platforms,
+            "reused_platforms": list(
+                existing_ready_assets.keys()
+            ),
+            "blueprint_provider": blueprint_provider,
+            "design_data": design_data,
+            "saved_assets": saved_assets,
+        }
 
         mark_task_done(
             client,
             design_task_id,
-            design_data,
+            output_data,
         )
 
         print(
             "Design Agent selesai | "
-            f"total_assets={len(saved_assets)}"
+            f"generated={len(generated_platforms)} | "
+            f"reused={len(existing_ready_assets)}"
         )
 
         return {
             "agent_name": "design",
             "status": "done",
-            "output_data": design_data,
+            "output_data": output_data,
             "saved_assets": saved_assets,
         }
 
