@@ -7,15 +7,41 @@ from app.agents.task_helpers import (
     mark_task_running,
 )
 from app.services.database import db
+from app.services.image_storage import BUCKET_NAME
+
+
+def _get_video_path(video_data: dict) -> str:
+    """Mengambil path MP4 dari output Video Agent."""
+
+    if not video_data.get("video_rendered"):
+        raise RuntimeError(
+            "Video Agent belum berhasil menghasilkan video MP4."
+        )
+
+    video_path = (
+        video_data.get("video_path")
+        or video_data.get("video_storage_path")
+        or video_data.get("storage_path")
+    )
+
+    if not video_path:
+        raise RuntimeError(
+            "Path video MP4 tidak ditemukan pada output Video Agent."
+        )
+
+    return str(video_path)
 
 
 def run_publishing_agent(run_id: UUID) -> dict:
     """
     Publishing Agent:
     1. Memeriksa hasil Quality Agent.
-    2. Mengambil caption dari Copywriter.
-    3. Membuat antrean publikasi untuk tiga platform.
-    4. Menunggu persetujuan manual.
+    2. Mengambil caption Copywriter.
+    3. Mengambil video MP4 hasil Video Agent.
+    4. Membuat antrean Instagram Reels.
+    5. Membuat antrean Facebook Reels.
+    6. Membuat antrean gambar Threads.
+    7. Menunggu persetujuan manual melalui Telegram.
     """
 
     client = db()
@@ -31,13 +57,17 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         tasks = response.data or []
 
+        # ==========================================
+        # 1. VALIDASI QUALITY AGENT
+        # ==========================================
+
         quality_task = next(
             (
                 task for task in tasks
                 if task["agent_name"] == "quality"
                 and task["status"] == "done"
             ),
-            None
+            None,
         )
 
         if not quality_task:
@@ -45,13 +75,16 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 "Quality Agent belum menyelesaikan pemeriksaan."
             )
 
-        quality_data = quality_task["output_data"]
+        quality_data = quality_task.get("output_data") or {}
 
         if quality_data.get("decision") != "approved":
             raise RuntimeError(
-                "Konten belum disetujui Quality Agent. "
-                "Perbaiki konten sebelum menyiapkan publikasi."
+                "Konten belum disetujui Quality Agent."
             )
+
+        # ==========================================
+        # 2. VALIDASI COPYWRITER
+        # ==========================================
 
         copywriter_task = next(
             (
@@ -59,7 +92,7 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 if task["agent_name"] == "copywriter"
                 and task["status"] == "done"
             ),
-            None
+            None,
         )
 
         if not copywriter_task:
@@ -67,14 +100,57 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 "Hasil Copywriter Agent belum tersedia."
             )
 
-        copywriter_data = copywriter_task["output_data"]
+        copywriter_data = (
+            copywriter_task.get("output_data") or {}
+        )
+
+        # ==========================================
+        # 3. VALIDASI VIDEO AGENT
+        # ==========================================
+
+        video_task = next(
+            (
+                task for task in tasks
+                if task["agent_name"] == "video"
+                and task["status"] == "done"
+            ),
+            None,
+        )
+
+        if not video_task:
+            raise RuntimeError(
+                "Video Agent belum menyelesaikan pembuatan video."
+            )
+
+        video_data = video_task.get("output_data") or {}
+
+        video_path = _get_video_path(video_data)
+
+        video_bucket = (
+            video_data.get("video_bucket")
+            or BUCKET_NAME
+        )
+
+        video_mime_type = (
+            video_data.get("video_mime_type")
+            or "video/mp4"
+        )
+
+        if video_mime_type != "video/mp4":
+            raise RuntimeError(
+                "Format video harus MP4."
+            )
+
+        # ==========================================
+        # 4. VALIDASI PUBLISHING TASK
+        # ==========================================
 
         publishing_task = next(
             (
                 task for task in tasks
                 if task["agent_name"] == "publishing"
             ),
-            None
+            None,
         )
 
         if not publishing_task:
@@ -83,17 +159,18 @@ def run_publishing_agent(run_id: UUID) -> dict:
             )
 
         publishing_task_id = publishing_task["id"]
-        mark_task_running(client, run_id, publishing_task_id, "publishing")
 
-        
-        # Mapping platform publishing ke image_assets
-        platform_asset_mapping = {
-            "facebook": "facebook",
-            "instagram": "instagram_story",
-            "threads": "threads"
-        }
+        mark_task_running(
+            client,
+            run_id,
+            publishing_task_id,
+            "publishing",
+        )
 
-        # Ambil aset desain untuk run ini
+        # ==========================================
+        # 5. AMBIL IMAGE ASSETS THREADS
+        # ==========================================
+
         assets_response = (
             client.table("image_assets")
             .select("id, platform, image_path, status")
@@ -103,75 +180,152 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         assets = assets_response.data or []
 
-        # Buat lookup berdasarkan platform
         asset_lookup = {
             asset["platform"]: asset
             for asset in assets
         }
 
-        platforms = [
-            "facebook",
-            "instagram",
-            "threads"
-        ]
+        threads_asset = asset_lookup.get("threads")
 
-        jobs = []
+        if not threads_asset:
+            raise RuntimeError(
+                "Image asset Threads tidak ditemukan."
+            )
 
-        for platform in platforms:
-            content = copywriter_data.get(platform)
-            if not content and platform == "instagram":
-                content = (
-                    copywriter_data.get("instagram_story")
-                    or copywriter_data.get("instagram_reels")
-                )
+        if threads_asset.get("status") != "ready":
+            raise RuntimeError(
+                "Image asset Threads belum ready."
+            )
 
-            if not content:
-                raise RuntimeError(
-                    f"Konten {platform} tidak tersedia."
-                )
+        threads_image_path = threads_asset.get("image_path")
 
-            caption = content.get("caption", "").strip()
-            cta = content.get("cta", "").strip()
+        if not threads_image_path:
+            raise RuntimeError(
+                "Image path Threads masih kosong."
+            )
 
-            if not caption:
-                raise RuntimeError(
-                    f"Caption {platform} masih kosong."
-                )
+        # ==========================================
+        # 6. SIAPKAN CAPTION INSTAGRAM
+        # ==========================================
 
-            # Cari aset gambar yang sesuai platform
-            asset_platform = platform_asset_mapping[platform]
-            asset = asset_lookup.get(asset_platform)
+        instagram_content = (
+            copywriter_data.get("instagram_reels")
+            or copywriter_data.get("instagram")
+            or copywriter_data.get("instagram_story")
+        )
 
-            if not asset:
-                raise RuntimeError(
-                    f"Image asset {asset_platform} tidak ditemukan."
-                )
+        if not instagram_content:
+            raise RuntimeError(
+                "Konten Instagram Reels tidak tersedia."
+            )
 
-            if asset.get("status") != "ready":
-                raise RuntimeError(
-                    f"Image asset {asset_platform} belum ready."
-                )
+        instagram_caption = str(
+            instagram_content.get("caption") or ""
+        ).strip()
 
-            media_path = asset.get("image_path")
+        instagram_cta = str(
+            instagram_content.get("cta") or ""
+        ).strip()
 
-            if not media_path:
-                raise RuntimeError(
-                    f"Image path {asset_platform} masih kosong."
-                )
+        if not instagram_caption:
+            raise RuntimeError(
+                "Caption Instagram masih kosong."
+            )
 
-            full_caption = caption
+        if instagram_cta:
+            instagram_caption += "\n\n" + instagram_cta
 
-            if cta:
-                full_caption += "\n\n" + cta
+        # ==========================================
+        # 7. SIAPKAN CAPTION FACEBOOK
+        # ==========================================
 
-            jobs.append({
+        facebook_content = copywriter_data.get("facebook")
+
+        if not facebook_content:
+            raise RuntimeError(
+                "Konten Facebook Reels tidak tersedia."
+            )
+
+        facebook_caption = str(
+            facebook_content.get("caption") or ""
+        ).strip()
+
+        facebook_cta = str(
+            facebook_content.get("cta") or ""
+        ).strip()
+
+        if not facebook_caption:
+            raise RuntimeError(
+                "Caption Facebook masih kosong."
+            )
+
+        if facebook_cta:
+            facebook_caption += "\n\n" + facebook_cta
+
+        # ==========================================
+        # 8. SIAPKAN CAPTION THREADS
+        # ==========================================
+
+        threads_content = (
+            copywriter_data.get("threads")
+        )
+
+        if not threads_content:
+            raise RuntimeError(
+                "Konten Threads tidak tersedia."
+            )
+
+        threads_caption = str(
+            threads_content.get("caption") or ""
+        ).strip()
+
+        threads_cta = str(
+            threads_content.get("cta") or ""
+        ).strip()
+
+        if not threads_caption:
+            raise RuntimeError(
+                "Caption Threads masih kosong."
+            )
+
+        if threads_cta:
+            threads_caption += "\n\n" + threads_cta
+
+        # ==========================================
+        # 9. BUAT PUBLISHING JOBS
+        # ==========================================
+
+        jobs = [
+            {
                 "run_id": str(run_id),
-                "platform": platform,
+                "platform": "instagram",
+                "media_type": "video",
+                "placement": "reels",
+                "media_path": video_path,
+                "media_bucket": video_bucket,
+                "caption": instagram_caption,
+                "status": "pending_approval",
+            },
+            {
+                "run_id": str(run_id),
+                "platform": "facebook",
+                "media_type": "video",
+                "placement": "reels",
+                "media_path": video_path,
+                "media_bucket": video_bucket,
+                "caption": facebook_caption,
+                "status": "pending_approval",
+            },
+            {
+                "run_id": str(run_id),
+                "platform": "threads",
                 "media_type": "image",
-                "media_path": media_path,
-                "caption": full_caption,
-                "status": "pending_approval"
-            })
+                "media_path": threads_image_path,
+                "media_bucket": BUCKET_NAME,
+                "caption": threads_caption,
+                "status": "pending_approval",
+            },
+        ]
 
         inserted = (
             client.table("publishing_jobs")
@@ -184,27 +338,50 @@ def run_publishing_agent(run_id: UUID) -> dict:
                 "Gagal membuat antrean publikasi."
             )
 
+        # ==========================================
+        # 10. SIMPAN OUTPUT PUBLISHING AGENT
+        # ==========================================
+
         output_data = {
             "decision": "pending_approval",
-            "message": "Paket publikasi menunggu persetujuan manual.",
-            "jobs": inserted.data
+            "message": (
+                "Paket publikasi menunggu persetujuan manual."
+            ),
+            "video": {
+                "path": video_path,
+                "bucket": video_bucket,
+                "mime_type": video_mime_type,
+            },
+            "jobs": inserted.data,
         }
 
-        mark_task_done(client, publishing_task_id, output_data)
+        mark_task_done(
+            client,
+            publishing_task_id,
+            output_data,
+        )
 
         client.table("agent_runs").update({
             "status": "waiting_approval",
-            "current_agent": "publishing"
+            "current_agent": "publishing",
         }).eq("id", str(run_id)).execute()
 
         return {
             "agent_name": "publishing",
             "status": "done",
-            "output_data": output_data
+            "output_data": output_data,
         }
 
     except Exception as e:
-        mark_task_failed(client, run_id, "publishing", str(e), task_id=publishing_task_id)
+
+        mark_task_failed(
+            client,
+            run_id,
+            "publishing",
+            str(e),
+            task_id=publishing_task_id,
+        )
+
         raise RuntimeError(
             f"Publishing Agent gagal: {str(e)}"
         ) from e

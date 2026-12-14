@@ -8,3 +8,4 @@ google-genai
 httpx
 cryptography
 python-multipart
+imageio-ffmpeg==0.8.2
