@@ -611,81 +611,181 @@ def generate_image(
     reference_image_bytes: bytes | None = None,
     reference_image_mime_type: str = "image/jpeg",
 ) -> bytes | None:
-    """Gemini Image sebagai generator utama dan Cloudflare sebagai fallback."""
+    """
+    Gemini Image sebagai generator utama.
+    Cloudflare FLUX menjadi fallback jika Gemini gagal.
+    """
+
     global _IMAGE_GEN_QUOTA_DISABLED_UNTIL
 
     if not prompt or not prompt.strip():
         print("Image Generation dilewati: prompt kosong.")
         return None
 
-    safe_ratio = aspect_ratio if aspect_ratio in SUPPORTED_ASPECT_RATIOS else "1:1"
-    reference_mime_type = reference_image_mime_type
+    safe_ratio = (
+        aspect_ratio
+        if aspect_ratio in SUPPORTED_ASPECT_RATIOS
+        else "1:1"
+    )
+
     if reference_image_bytes:
         try:
-            reference_mime_type = _normalize_image_mime_type(
-                reference_image_bytes, reference_image_mime_type
+            reference_image_mime_type = (
+                _normalize_image_mime_type(
+                    reference_image_bytes,
+                    reference_image_mime_type,
+                )
             )
         except Exception as exc:
-            print(f"Foto referensi produk tidak valid: {exc}")
+            print(
+                "Foto referensi produk tidak valid: "
+                f"{exc}"
+            )
             return None
 
-    def cloudflare(reason: str):
-        print(f"Mengaktifkan Cloudflare Image Fallback. Alasan: {reason}")
-        return generate_cloudflare_image(
-            prompt=prompt,
-            aspect_ratio=safe_ratio,
-            reference_image_bytes=reference_image_bytes,
+    def cloudflare_fallback(reason: str):
+        print(
+            "[image] Mengaktifkan Cloudflare fallback. "
+            f"Alasan: {reason}"
         )
 
+        try:
+            result = generate_cloudflare_image(
+                prompt=prompt,
+                aspect_ratio=safe_ratio,
+                reference_image_bytes=reference_image_bytes,
+            )
+
+            if _is_valid_image_bytes(result):
+                print(
+                    "[image] Cloudflare fallback berhasil: "
+                    f"{len(result)} bytes."
+                )
+                return result
+
+            print(
+                "[image] Cloudflare fallback tidak "
+                "menghasilkan gambar valid."
+            )
+
+            return None
+
+        except Exception as exc:
+            print(
+                "[image] Cloudflare fallback error: "
+                f"{str(exc)[:400]}"
+            )
+            return None
+
+    # Gemini Image dinonaktifkan.
     if not is_gemini_image_gen_enabled():
-        return cloudflare("Gemini Image Gen dinonaktifkan.")
+        return cloudflare_fallback(
+            "Gemini Image Gen dinonaktifkan."
+        )
+
+    # Gemini Image sedang cooldown.
     if time.time() < _IMAGE_GEN_QUOTA_DISABLED_UNTIL:
-        return cloudflare("Gemini Image Gen masih dalam cooldown.")
+        return cloudflare_fallback(
+            "Gemini Image Gen masih dalam cooldown."
+        )
 
     api_key = os.getenv("GEMINI_API_KEY")
+
     if not api_key:
-        return cloudflare("GEMINI_API_KEY tidak tersedia.")
+        return cloudflare_fallback(
+            "GEMINI_API_KEY tidak tersedia."
+        )
 
     model = get_gemini_image_model()
+
     try:
         client = _get_gemini_client(api_key)
-        config_kwargs = {"response_modalities": ["IMAGE"]}
-        image_config_cls = getattr(types, "ImageConfig", None)
+
+        config_kwargs = {
+            "response_modalities": ["IMAGE"],
+        }
+
+        image_config_cls = getattr(
+            types,
+            "ImageConfig",
+            None,
+        )
+
         if image_config_cls is not None:
-            config_kwargs["image_config"] = image_config_cls(aspect_ratio=safe_ratio)
-        config = types.GenerateContentConfig(**config_kwargs)
+            config_kwargs["image_config"] = (
+                image_config_cls(
+                    aspect_ratio=safe_ratio
+                )
+            )
+
+        config = types.GenerateContentConfig(
+            **config_kwargs
+        )
 
         contents = prompt
+
         if reference_image_bytes:
             contents = [
                 types.Part.from_bytes(
-                    data=reference_image_bytes, mime_type=reference_mime_type
+                    data=reference_image_bytes,
+                    mime_type=reference_image_mime_type,
                 ),
                 prompt,
             ]
 
-        print(f"Memulai Gemini Image Generation: model={model}, ratio={safe_ratio}")
-        response = client.models.generate_content(
-            model=model, contents=contents, config=config
+        print(
+            "[image] Memulai Gemini Image Generation: "
+            f"model={model}, ratio={safe_ratio}, "
+            f"reference={bool(reference_image_bytes)}"
         )
+
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
+
         image_bytes = _extract_image_bytes(response)
-        if image_bytes:
+
+        if _is_valid_image_bytes(image_bytes):
             print(
-                f"Gemini Image Gen berhasil: model={model}, "
-                f"format={_detect_image_mime_type(image_bytes)}, size={len(image_bytes)} bytes."
+                "[image] Gemini Image Gen berhasil: "
+                f"model={model}, "
+                f"format={_detect_image_mime_type(image_bytes)}, "
+                f"size={len(image_bytes)} bytes."
             )
+
             return image_bytes
 
-        return cloudflare("Gemini tidak menghasilkan gambar valid.")
+        print(
+            "[image] Gemini tidak mengembalikan "
+            "gambar yang valid."
+        )
+
+        return cloudflare_fallback(
+            "Gemini tidak menghasilkan gambar valid."
+        )
 
     except Exception as exc:
         message = str(exc)
+
         if _is_retryable_gemini_error(exc):
-            _IMAGE_GEN_QUOTA_DISABLED_UNTIL = time.time() + 300
-            print(
-                f"Gemini Image Gen ({model}) mengalami gangguan/kuota. "
-                f"Cooldown lokal 5 menit. Detail: {message[:300]}"
+            _IMAGE_GEN_QUOTA_DISABLED_UNTIL = (
+                time.time() + 300
             )
-            return cloudflare("Gemini mengalami gangguan sementara atau error kuota.")
-        print(f"Gemini Image Gen ({model}) gagal: {message[:300]}")
-        return None
+
+            print(
+                f"[image] Gemini Image ({model}) mengalami "
+                "gangguan atau batas penggunaan. "
+                f"Cooldown 5 menit. Detail: {message[:300]}"
+            )
+
+        else:
+            print(
+                f"[image] Gemini Image ({model}) gagal. "
+                f"Detail: {message[:300]}"
+            )
+
+        return cloudflare_fallback(
+            f"Gemini gagal: {message[:250]}"
+        )
