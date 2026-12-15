@@ -99,35 +99,25 @@ def is_gemini_image_gen_enabled() -> bool:
 # GEMINI ERROR HANDLING
 # =========================================================
 
-def _is_retryable_gemini_error(
-    exc: Exception,
-) -> bool:
-    """
-    Memeriksa error sementara Gemini.
+def _get_gemini_status_code(exc: Exception) -> int | None:
+    """Mengambil HTTP status code dari pesan error Gemini."""
+    match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
+    return int(match.group(1)) if match else None
 
-    Error sementara:
-    - 429 RESOURCE_EXHAUSTED
-    - 500 INTERNAL
-    - 502 BAD GATEWAY
-    - 503 UNAVAILABLE
-    - 504 DEADLINE EXCEEDED
-    - Timeout dan gangguan koneksi.
-    """
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    """Memeriksa apakah error Gemini bersifat sementara."""
+    status_code = _get_gemini_status_code(exc)
+
+    if status_code in {429, 500, 502, 503, 504}:
+        return True
 
     message = str(exc).lower()
-
     retryable_signals = (
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
         "unavailable",
         "high demand",
         "resource_exhausted",
         "rate limit",
-        "quota",
-        "internal server error",
         "deadline exceeded",
         "timeout",
         "temporarily",
@@ -137,10 +127,29 @@ def _is_retryable_gemini_error(
         "network error",
     )
 
-    return any(
-        signal in message
-        for signal in retryable_signals
-    )
+    return any(signal in message for signal in retryable_signals)
+
+
+def _get_gemini_retry_delay(
+    exc: Exception,
+    attempt: int,
+    base_delay: float,
+    max_delay: float = 20.0,
+) -> float:
+    """Exponential backoff dengan jitter untuk error sementara."""
+    status_code = _get_gemini_status_code(exc)
+
+    if status_code == 429:
+        base = max(base_delay, 8.0)
+    elif status_code == 503:
+        base = max(base_delay, 4.0)
+    else:
+        base = base_delay
+
+    delay = base * (2 ** attempt)
+    delay += random.uniform(0.5, 2.0)
+
+    return min(delay, max_delay)
 
 
 def _get_gemini_client(api_key: str):
@@ -762,56 +771,33 @@ def generate_text(
 ) -> str:
     """
     Gemini Text Generation dengan retry dan model fallback.
-
-    Urutan:
-    1. Model utama.
-    2. Retry dengan exponential backoff.
-    3. Model alternatif.
-    4. Error jika semua model gagal.
-
-    Maksimal dua percobaan per model.
+    Maksimal dua percobaan per model secara default.
     """
 
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY belum dikonfigurasi."
-        )
+        raise RuntimeError("GEMINI_API_KEY belum dikonfigurasi.")
 
     if not prompt or not prompt.strip():
-        raise ValueError(
-            "Prompt Gemini tidak boleh kosong."
-        )
+        raise ValueError("Prompt Gemini tidak boleh kosong.")
 
     primary_model = get_gemini_model()
-
-    models = [
-        primary_model,
-        *get_gemini_fallback_models(),
-    ]
+    models = [primary_model, *get_gemini_fallback_models()]
 
     config_kwargs = {}
 
     if system_instruction:
-        config_kwargs["system_instruction"] = (
-            system_instruction
-        )
+        config_kwargs["system_instruction"] = system_instruction
 
     if response_mime_type:
-        config_kwargs["response_mime_type"] = (
-            response_mime_type
-        )
+        config_kwargs["response_mime_type"] = response_mime_type
 
     if max_output_tokens is not None:
-        config_kwargs["max_output_tokens"] = int(
-            max_output_tokens
-        )
+        config_kwargs["max_output_tokens"] = int(max_output_tokens)
 
     config = (
-        types.GenerateContentConfig(
-            **config_kwargs
-        )
+        types.GenerateContentConfig(**config_kwargs)
         if config_kwargs
         else None
     )
@@ -823,7 +809,6 @@ def generate_text(
             image_bytes,
             image_mime_type,
         )
-
         contents = [
             types.Part.from_bytes(
                 data=image_bytes,
@@ -833,29 +818,33 @@ def generate_text(
         ]
 
     client = _get_gemini_client(api_key)
-
     errors = []
+
     max_attempts = max(
         1,
-        int(os.getenv("GEMINI_MAX_ATTEMPTS_PER_MODEL", "2")),
+        min(
+            int(os.getenv("GEMINI_MAX_ATTEMPTS_PER_MODEL", "2")),
+            3,
+        ),
     )
+
     retry_base_delay = max(
-        0.1,
-        float(os.getenv("GEMINI_RETRY_BASE_DELAY", "0.5")),
+        1.0,
+        float(os.getenv("GEMINI_RETRY_BASE_DELAY", "4")),
     )
+
     fallback_delay = max(
-        0.0,
-        float(os.getenv("GEMINI_FALLBACK_DELAY", "0.2")),
+        1.0,
+        float(os.getenv("GEMINI_FALLBACK_DELAY", "2")),
     )
 
     request_started = time.perf_counter()
 
     for model_index, model in enumerate(models):
-
         for attempt in range(max_attempts):
-
             try:
                 attempt_started = time.perf_counter()
+
                 print(
                     "Gemini Text Generation: "
                     f"model={model}, "
@@ -882,6 +871,7 @@ def generate_text(
 
                 elapsed = time.perf_counter() - attempt_started
                 total_elapsed = time.perf_counter() - request_started
+
                 print(
                     "Gemini berhasil: "
                     f"model={model}, "
@@ -890,16 +880,13 @@ def generate_text(
                 )
 
                 if model != primary_model:
-                    print(
-                        "Gemini fallback berhasil: "
-                        f"model={model}"
-                    )
+                    print(f"Gemini fallback berhasil: {model}")
 
                 return result.strip()
 
             except Exception as exc:
-
                 error_message = str(exc)
+                status_code = _get_gemini_status_code(exc)
 
                 errors.append(
                     f"{model}: {error_message[:300]}"
@@ -907,56 +894,50 @@ def generate_text(
 
                 print(
                     "Gemini model gagal: "
-                    f"{model}, "
+                    f"model={model}, "
+                    f"status={status_code}, "
                     f"attempt={attempt + 1}/{max_attempts}, "
                     f"error={error_message[:250]}"
                 )
 
-                # Jangan mengulang error permanen.
                 if not _is_retryable_gemini_error(exc):
                     raise RuntimeError(
                         "Gemini mengalami error permanen "
                         f"pada model {model}: {error_message}"
                     ) from exc
 
-                # Exponential backoff dengan jitter.
                 if attempt < max_attempts - 1:
-
-                    delay = (
-                        retry_base_delay * (2 ** attempt)
-                    ) + random.uniform(0.1, 0.4)
-
-                    print(
-                        "Gemini retry menunggu "
-                        f"{delay:.1f} detik."
+                    delay = _get_gemini_retry_delay(
+                        exc=exc,
+                        attempt=attempt,
+                        base_delay=retry_base_delay,
                     )
 
+                    print(
+                        "Gemini mengalami gangguan sementara. "
+                        f"Retry dalam {delay:.1f} detik."
+                    )
                     time.sleep(delay)
 
-        # Beri jeda sebelum berpindah model.
         if model_index < len(models) - 1:
-
             next_model = models[model_index + 1]
+            delay = fallback_delay + random.uniform(0.5, 1.5)
 
             print(
-                "Model sebelumnya gagal. "
-                f"Beralih ke model alternatif: {next_model}"
+                f"Model {model} gagal. "
+                f"Beralih ke {next_model} "
+                f"setelah {delay:.1f} detik."
             )
-
-            if fallback_delay:
-                time.sleep(
-                    fallback_delay + random.uniform(0.0, 0.15)
-                )
+            time.sleep(delay)
 
     error_summary = "\n".join(errors)
 
     raise RuntimeError(
         "Semua model Gemini gagal menghasilkan respons. "
-        "Kemungkinan layanan sedang mengalami gangguan "
-        "atau batas penggunaan tercapai.\n"
+        "Layanan mungkin sedang mengalami gangguan sementara "
+        "atau batas penggunaan API tercapai.\n"
         f"Detail:\n{error_summary}"
     )
-
 
 # =========================================================
 # GEMINI JSON GENERATION
@@ -967,7 +948,6 @@ def generate_json(
     system_instruction: str | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
-    max_output_tokens: int | None = None,
 ) -> dict | list:
 
     raw = generate_text(
@@ -976,7 +956,6 @@ def generate_json(
         response_mime_type="application/json",
         image_bytes=image_bytes,
         image_mime_type=image_mime_type,
-        max_output_tokens=max_output_tokens,
     )
 
     cleaned = _strip_markdown_fences(raw)
