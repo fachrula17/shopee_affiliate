@@ -124,7 +124,6 @@ def _ensure_affiliate_link(
                     raise RuntimeError(
                         "Format komentar Threads tidak valid."
                     )
-
             else:
                 raise RuntimeError(
                     "Threads harus memiliki lima komentar."
@@ -237,8 +236,6 @@ def _normalize_threads(content_data: dict) -> dict:
         threads.get("topic") or "Lifestyle"
     ).strip()[:40]
 
-    # Field caption tetap disediakan untuk kompatibilitas
-    # dengan komponen lama yang membaca caption.
     threads["caption"] = main_post
 
     return content_data
@@ -250,6 +247,10 @@ def _validate_platform_content(
 ) -> dict:
     """
     Memastikan hasil Copywriter sesuai strategi Content Analyze.
+
+    Copywriter hanya menyiapkan bahan awal video.
+    Video Agent bertanggung jawab membuat video_brief
+    lengkap sebelum proses generate video.
     """
 
     for platform in SUPPORTED_PLATFORMS:
@@ -295,12 +296,45 @@ def _validate_platform_content(
                 )
 
         if block["video_required"]:
-            video_brief = block.get("video_brief")
+            # Brief final dibuat oleh Video Agent.
+            block["video_brief"] = None
 
-            if not isinstance(video_brief, dict):
+            # Bahan awal untuk Video Agent.
+            block["video_script"] = str(
+                block.get("video_script")
+                or block.get("script")
+                or block.get("narration")
+                or block.get("caption")
+                or ""
+            ).strip()
+
+            block["video_hook"] = str(
+                block.get("video_hook")
+                or block.get("hook")
+                or ""
+            ).strip()
+
+            block["video_concept"] = str(
+                block.get("video_concept")
+                or block.get("concept")
+                or ""
+            ).strip()
+
+            block["video_overlay"] = str(
+                block.get("video_overlay")
+                or block.get("text_overlay")
+                or ""
+            ).strip()
+
+            if not block["video_script"] and not block["video_hook"]:
                 raise RuntimeError(
-                    f"Video brief {platform} tidak tersedia."
+                    f"Bahan awal video {platform} kosong. "
+                    "Copywriter harus menghasilkan hook "
+                    "atau narasi untuk Video Agent."
                 )
+
+        else:
+            block["video_brief"] = None
 
     return content_data
 
@@ -318,6 +352,8 @@ def run_copywriter_agent(
     5. Memastikan link affiliate tersedia.
     6. Menyimpan hasil ke agent_tasks.
     7. Mendukung revisi Quality Agent.
+
+    Video brief final dibuat oleh Video Agent, bukan Copywriter.
     """
 
     client = db()
@@ -476,8 +512,6 @@ def run_copywriter_agent(
         # 6. Prompt Copywriter
         # -------------------------------------------------
 
-        # Hanya kirim bagian Content Analyze yang dibutuhkan
-        # Copywriter. Platform strategy dikirim satu kali.
         copywriter_analysis = {
             "overall_recommendation": analyze_data.get(
                 "overall_recommendation", {}
@@ -485,8 +519,9 @@ def run_copywriter_agent(
             "copywriter_instructions": analyze_data.get(
                 "copywriter_instructions", {}
             ),
-            # Tren Indonesia dan topik populer menjadi konteks editorial Threads.
-            "trend_analysis": analyze_data.get("trend_analysis", {}),
+            "trend_analysis": analyze_data.get(
+                "trend_analysis", {}
+            ),
             "platform_strategy": platform_strategy,
         }
 
@@ -538,6 +573,32 @@ PERSONA:
   jika sesuai.
 - Produk pria atau unisex boleh menggunakan "aku" atau "saya".
 - Jangan menciptakan testimoni palsu.
+
+==================================================
+PEMBAGIAN TUGAS VIDEO AGENT
+==================================================
+
+Copywriter hanya bertanggung jawab membuat bahan awal:
+- Hook awal.
+- Ide atau konsep cerita video.
+- Narasi awal.
+- Teks overlay awal.
+- Soft CTA.
+
+Jangan membuat video_brief final.
+Jangan menganggap video_brief sudah tersedia.
+
+Video Agent bertanggung jawab:
+- Membuat video_brief lengkap.
+- Menentukan adegan dan urutannya.
+- Menentukan durasi setiap adegan.
+- Menentukan visual dan gerakan kamera.
+- Menentukan narasi dan teks overlay.
+- Memvalidasi kelengkapan brief.
+- Menyimpan brief sebelum generate video.
+
+Generate video hanya boleh dilakukan setelah
+video_brief berhasil dibuat dan lolos validasi.
 
 ==================================================
 KHUSUS THREADS — TREND-LED STORYTELLING
@@ -626,7 +687,10 @@ Jika carousel:
 
 Jika video atau video_design:
 - Buat caption.
-- Buat video_brief.
+- Buat hook awal.
+- Buat konsep adegan awal.
+- Buat narasi awal atau teks overlay.
+- Jangan membuat video_brief final.
 
 ==================================================
 INSTAGRAM STORY
@@ -640,7 +704,10 @@ Jika image atau carousel:
 - Berikan visual direction.
 
 Jika video atau video_design:
-- Buat video_brief.
+- Buat hook awal.
+- Buat konsep adegan awal.
+- Buat narasi awal atau teks overlay.
+- Jangan membuat video_brief final.
 
 ==================================================
 INSTAGRAM REELS
@@ -650,10 +717,11 @@ Ikuti format Content Analyze.
 
 Jika video atau video_design:
 - Buat hook 3 detik.
-- Buat urutan adegan.
-- Buat narasi atau teks overlay.
+- Buat konsep cerita dan urutan adegan awal.
+- Buat narasi atau teks overlay awal.
 - Buat soft CTA.
 - Jangan membuat demonstrasi fitur yang tidak diketahui.
+- Jangan membuat video_brief final.
 
 ==================================================
 FACEBOOK
@@ -694,7 +762,11 @@ Struktur wajib:
     "cta": "",
     "slides": [],
     "visual_direction": "",
-    "video_brief": null
+    "video_brief": null,
+    "video_hook": "",
+    "video_concept": "",
+    "video_script": "",
+    "video_overlay": ""
   }},
   "instagram_story": {{
     "content_format": "",
@@ -703,14 +775,22 @@ Struktur wajib:
     "cta": "",
     "slides": [],
     "visual_direction": "",
-    "video_brief": null
+    "video_brief": null,
+    "video_hook": "",
+    "video_concept": "",
+    "video_script": "",
+    "video_overlay": ""
   }},
   "instagram_reels": {{
     "content_format": "",
     "title": "",
     "caption": "",
     "cta": "",
-    "video_brief": null
+    "video_brief": null,
+    "video_hook": "",
+    "video_concept": "",
+    "video_script": "",
+    "video_overlay": ""
   }},
   "facebook": {{
     "content_format": "",
@@ -719,7 +799,11 @@ Struktur wajib:
     "cta": "",
     "slides": [],
     "visual_direction": "",
-    "video_brief": null
+    "video_brief": null,
+    "video_hook": "",
+    "video_concept": "",
+    "video_script": "",
+    "video_overlay": ""
   }},
   "hashtags": []
 }}
@@ -753,15 +837,21 @@ Untuk Threads, hasil harus berupa satu status utama
 dan lima komentar berantai.
 Komentar kelima wajib berisi CTA dan link affiliate.
 
+Untuk konten video, buat bahan awal saja.
+Video Agent akan menyusun video_brief final sebelum generate video.
+
 Output hanya JSON valid tanpa markdown.
 """
 
         generation_started = time.perf_counter()
+
         content_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction,
             max_output_tokens=8192,
+            agent="copywriter",
         )
+
         print(
             "Copywriter Gemini selesai: "
             f"seconds={time.perf_counter() - generation_started:.2f}, "
@@ -777,9 +867,7 @@ Output hanya JSON valid tanpa markdown.
         # 7. Normalisasi dan validasi hasil
         # -------------------------------------------------
 
-        content_data = _normalize_threads(
-            content_data
-        )
+        content_data = _normalize_threads(content_data)
 
         content_data = _validate_platform_content(
             content_data,
