@@ -139,7 +139,22 @@ def _get_platform_strategy(client, run_id: UUID) -> dict:
 
 
 def _get_required_platforms(strategy: dict) -> dict:
-    result = {}
+    """
+    Menggabungkan alias platform menjadi satu platform publikasi.
+
+    Prioritas Instagram:
+    1. instagram
+    2. instagram_story
+    3. instagram_reels
+    4. ig
+
+    Hanya satu job Instagram dibuat per run.
+    """
+
+    if not isinstance(strategy, dict):
+        raise RuntimeError(
+            "platform_strategy harus berupa JSON object."
+        )
 
     supported_formats = (
         VIDEO_FORMATS
@@ -148,15 +163,64 @@ def _get_required_platforms(strategy: dict) -> dict:
         | TEXT_FORMATS
     )
 
-    for raw_platform, config in strategy.items():
-        platform = _normalize_platform(raw_platform)
+    platform_priority = {
+        "facebook": [
+            "facebook",
+            "fb",
+            "facebook_reels",
+        ],
+        "instagram": [
+            "instagram",
+            "instagram_story",
+            "instagram_reels",
+            "ig",
+        ],
+        "threads": [
+            "threads",
+        ],
+    }
 
-        if not platform or not isinstance(config, dict):
+    # Simpan konfigurasi berdasarkan nama asli platform.
+    grouped = {}
+
+    for raw_platform, config in strategy.items():
+        original_name = str(
+            raw_platform or ""
+        ).strip().lower()
+
+        platform = _normalize_platform(original_name)
+
+        if not platform:
+            continue
+
+        if not isinstance(config, dict):
+            continue
+
+        grouped.setdefault(platform, {})[
+            original_name
+        ] = config
+
+    result = {}
+
+    # Pilih satu konfigurasi berdasarkan prioritas.
+    for platform, aliases in platform_priority.items():
+        candidates = grouped.get(platform, {})
+
+        selected_config = None
+        selected_alias = None
+
+        for alias in aliases:
+            if alias in candidates:
+                selected_config = candidates[alias]
+                selected_alias = alias
+                break
+
+        if selected_config is None:
             continue
 
         content_format = _normalize_content_format(
-            config.get("content_format")
-            or config.get("format")
+            selected_config.get("content_format")
+            or selected_config.get("format")
             or ""
         )
 
@@ -176,15 +240,10 @@ def _get_required_platforms(strategy: dict) -> dict:
                 f"Format carousel untuk {platform} belum didukung."
             )
 
-        if platform in result:
-            raise RuntimeError(
-                f"Platform {platform} muncul lebih dari sekali "
-                "dalam platform_strategy."
-            )
-
         result[platform] = {
-            **config,
+            **selected_config,
             "content_format": content_format,
+            "source_platform": selected_alias,
         }
 
     if not result:
@@ -641,7 +700,6 @@ def _is_threads_job_safe_to_repair(existing_job: dict) -> bool:
         "thread_publish_state",
     )
 
-    # Jangan mengubah job yang sudah mencatat proses publikasi.
     if publish_state.get("main_publish_started"):
         return False
 
@@ -860,9 +918,6 @@ def run_publishing_agent(run_id: UUID) -> dict:
 
         publishing_task_id = publishing_task["id"]
 
-        # Jangan langsung return ketika task berstatus done.
-        # Job lama tetap perlu diperiksa dan diverifikasi.
-
         mark_task_running(
             client,
             run_id,
@@ -964,7 +1019,6 @@ def run_publishing_agent(run_id: UUID) -> dict:
                     "Tidak semua publishing jobs berhasil dibuat."
                 )
 
-            # Pastikan komentar ikut tersimpan pada hasil INSERT.
             for inserted_job in inserted_jobs:
                 if inserted_job.get("platform") != "threads":
                     continue
