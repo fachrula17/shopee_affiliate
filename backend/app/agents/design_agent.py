@@ -14,750 +14,151 @@ from app.services.image_renderer import render_design
 from app.services.image_storage import upload_image
 from app.services.product_image_finder import resolve_product_image_reference
 
-
-PLATFORMS = ("facebook", "instagram", "threads")
-
-PLATFORM_MAPPING = {
-    "facebook": "facebook",
-    "instagram": "instagram_story",
-    "threads": "threads",
-}
-
-DEFAULT_ASPECT_RATIOS = {
-    "facebook": "1:1",
-    "instagram": "9:16",
-    "threads": "1:1",
-}
-
-DESIGN_FORMATS = {
-    "image",
-    "carousel",
-    "video_design",
-}
-
-HEX_COLOR_RE = re.compile(
-    r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+LAYOUT_ARCHITECTURES = (
+    "premium_beauty_editorial",
+    "lifestyle_split_warm",
+    "editorial_fashion_magazine",
+    "futuristic_tech_hud",
+    "cozy_home_card",
+    "creative_promo_pop",
 )
 
-PILLOW_COLORS = {
-    "fashion": ["#29252C", "#766477", "#D9C7BD", "#F4EDE8"],
-    "beauty": ["#49333D", "#A87983", "#E8CFCB", "#F8F0EC"],
-    "electronics": ["#142B3B", "#315A70", "#A9C4D0", "#EAF0F2"],
-    "home": ["#51483D", "#8D806D", "#D5C6AC", "#F3EBDD"],
-    "food": ["#493629", "#96714D", "#D9B982", "#F5E9D3"],
-    "default": ["#263746", "#526B7B", "#C9BDAA", "#F2EEE7"],
+DEFAULT_PALETTES_BY_LAYOUT = {
+    "premium_beauty_editorial": ["#FBF5F2", "#F2DDD5", "#9C5B51", "#2B1E1A"],
+    "lifestyle_split_warm": ["#F7EFE5", "#E8D5C4", "#B85D3B", "#2D221B"],
+    "editorial_fashion_magazine": ["#F4F3EF", "#E2DFD7", "#111111", "#141414"],
+    "futuristic_tech_hud": ["#0A0F1E", "#131C33", "#00D4FF", "#F3F7FF"],
+    "cozy_home_card": ["#F5F1E9", "#FFFFFF", "#7A8450", "#2C2E26"],
+    "creative_promo_pop": ["#FFF6E5", "#FFE0B5", "#EA580C", "#1F160F"],
 }
 
-
-# ============================================================
-# PRODUCTION REQUIREMENTS
-# ============================================================
-
-def _normalize_platform_key(value: str) -> str | None:
-    value = str(value or "").strip().lower()
-
-    aliases = {
-        "fb": "facebook",
-        "facebook_reels": "facebook",
-        "instagram_story": "instagram",
-        "instagram_reels": "instagram",
-        "ig": "instagram",
-        "threads": "threads",
-    }
-
-    value = aliases.get(value, value)
-
-    return value if value in PLATFORMS else None
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 
-def _get_platform_strategy(
-    client,
-    run_id: UUID,
-) -> dict:
-    response = (
-        client.table("agent_tasks")
-        .select("status, output_data")
-        .eq("run_id", str(run_id))
-        .eq("agent_name", "content_analyze")
-        .limit(1)
-        .execute()
-    )
-
-    rows = response.data or []
-
-    if not rows:
-        raise RuntimeError(
-            "Content Analyze task tidak ditemukan."
-        )
-
-    task = rows[0]
-
-    if task.get("status") != "done":
-        raise RuntimeError(
-            "Content Analyze Agent belum selesai."
-        )
-
-    output_data = task.get("output_data") or {}
-
-    if not isinstance(output_data, dict):
-        raise RuntimeError(
-            "Output Content Analyze harus berupa JSON object."
-        )
-
-    strategy = output_data.get("platform_strategy")
-
-    if not isinstance(strategy, dict) or not strategy:
-        raise RuntimeError(
-            "platform_strategy dari Content Analyze tidak tersedia."
-        )
-
-    return strategy
-
-
-def _get_required_design_platforms(
-    client,
-    run_id: UUID,
-) -> list[str]:
-    strategy = _get_platform_strategy(
-        client,
-        run_id,
-    )
-
-    required = []
-
-    for raw_platform, config in strategy.items():
-        platform = _normalize_platform_key(raw_platform)
-
-        if not platform or not isinstance(config, dict):
-            continue
-
-        content_format = str(
-            config.get("content_format") or ""
-        ).strip().lower()
-
-        if content_format in DESIGN_FORMATS:
-            if platform not in required:
-                required.append(platform)
-
-    return [
-        platform
-        for platform in PLATFORMS
-        if platform in required
-    ]
-
-
-def _get_existing_ready_asset(
-    client,
-    run_id: UUID,
-    platform: str,
-) -> dict | None:
-    response = (
-        client.table("image_assets")
-        .select("*")
-        .eq("run_id", str(run_id))
-        .eq("platform", platform)
-        .eq("status", "ready")
-        .execute()
-    )
-
-    for asset in response.data or []:
-        if asset.get("image_path"):
-            return asset
-
-    return None
-
-
-def _get_existing_asset(
-    client,
-    run_id: UUID,
-    platform: str,
-) -> dict | None:
-    response = (
-        client.table("image_assets")
-        .select("*")
-        .eq("run_id", str(run_id))
-        .eq("platform", platform)
-        .execute()
-    )
-
-    rows = response.data or []
-
-    if not rows:
-        return None
-
-    # Prioritaskan aset ready dengan image_path.
-    for asset in rows:
-        if (
-            asset.get("status") == "ready"
-            and asset.get("image_path")
-        ):
-            return asset
-
-    return rows[0]
-
-
-def _get_revision_platforms(
-    revision_context: dict | None,
-) -> set[str]:
-    """
-    Mengambil platform yang disebutkan dalam instruksi revisi.
-
-    Jika Quality Agent tidak menyebut platform secara jelas,
-    semua platform desain yang diwajibkan akan diregenerasi.
-    """
-
-    if not isinstance(revision_context, dict):
-        return set()
-
-    sections = revision_context.get(
-        "affected_sections",
-        [],
-    )
-
-    if not isinstance(sections, list):
-        return set()
-
-    result = set()
-
-    for section in sections:
-        value = str(section or "").lower()
-
-        for platform in PLATFORMS:
-            if platform in value:
-                result.add(platform)
-
-    return result
-
-
-# ============================================================
-# IMAGE HELPERS
-# ============================================================
-
-def _detect_image_mime_type(
-    image_bytes: bytes | None,
-) -> str:
+def _detect_image_mime_type(image_bytes: bytes | None) -> str:
+    """Deteksi MIME type gambar berdasarkan signature byte."""
     if not image_bytes:
-        return "application/octet-stream"
-
+        return "image/jpeg"
     if image_bytes.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
-
     if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
-
-    if (
-        len(image_bytes) >= 12
-        and image_bytes[:4] == b"RIFF"
-        and image_bytes[8:12] == b"WEBP"
-    ):
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
         return "image/webp"
-
     if image_bytes.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
+    return "image/jpeg"
 
-    return "application/octet-stream"
 
-
-def _validate_image_bytes(
-    image_bytes: bytes | None,
-    label: str,
-) -> bytes:
-    if not image_bytes:
-        raise RuntimeError(
-            f"{label} tidak tersedia atau kosong."
-        )
-
-    if not isinstance(image_bytes, bytes):
-        try:
-            image_bytes = bytes(image_bytes)
-        except Exception as exc:
-            raise RuntimeError(
-                f"{label} bukan data gambar yang valid."
-            ) from exc
-
-    mime_type = _detect_image_mime_type(image_bytes)
-
-    if mime_type not in (
-        "image/jpeg",
-        "image/png",
-        "image/webp",
-        "image/gif",
-    ):
-        raise RuntimeError(
-            f"{label} bukan gambar JPEG, PNG, WEBP, atau GIF yang valid."
-        )
-
-    from PIL import Image
-    from io import BytesIO
-
+def _extract_recent_concepts(client, limit: int = 8) -> list[dict]:
+    """Mengambil ringkasan konsep desain terakhir agar Gemini tidak mengulang konsep yang sama."""
     try:
-        with Image.open(BytesIO(image_bytes)) as image:
-            image.verify()
-    except Exception as exc:
-        raise RuntimeError(
-            f"{label} tidak dapat dibaca: {exc}"
-        ) from exc
-
-    return image_bytes
-
-
-# ============================================================
-# COPYWRITER HELPERS
-# ============================================================
-
-def _find_platform_content(
-    copywriter_data: dict,
-    platform_key: str,
-) -> dict:
-    aliases = {
-        "facebook": ("facebook", "fb"),
-        "instagram": (
-            "instagram",
-            "instagram_story",
-            "instagram_reels",
-        ),
-        "threads": ("threads",),
-    }
-
-    for key in aliases.get(platform_key, (platform_key,)):
-        value = copywriter_data.get(key)
-
-        if isinstance(value, dict):
-            return value
-
-    for container_key in (
-        "platforms",
-        "content",
-        "contents",
-        "platform_content",
-    ):
-        container = copywriter_data.get(container_key)
-
-        if not isinstance(container, dict):
-            continue
-
-        for key in aliases.get(platform_key, (platform_key,)):
-            value = container.get(key)
-
-            if isinstance(value, dict):
-                return value
-
-    return {}
-
-
-def _extract_copywriting(
-    copywriter_data: dict,
-    platform_key: str,
-    product_name: str,
-) -> tuple[str, str]:
-    content = _find_platform_content(
-        copywriter_data,
-        platform_key,
-    )
-
-    headline = str(
-        content.get("headline")
-        or content.get("title")
-        or ""
-    ).strip()
-
-    supporting = str(
-        content.get("supporting_text")
-        or content.get("description")
-        or ""
-    ).strip()
-
-    caption = str(
-        content.get("caption")
-        or content.get("text")
-        or ""
-    ).strip()
-
-    if not headline and caption:
-        sentences = re.split(
-            r"(?<=[.!?])\s+",
-            caption,
-        )
-
-        headline = sentences[0].strip()
-
-        if len(sentences) > 1 and not supporting:
-            supporting = sentences[1].strip()
-
-    if not headline:
-        headline = product_name
-
-    headline = " ".join(headline.split())[:85]
-    supporting = " ".join(supporting.split())[:120]
-
-    return headline, supporting
-
-
-# ============================================================
-# DESIGN HISTORY
-# ============================================================
-
-def _extract_recent_concepts(
-    client,
-    limit: int = 8,
-) -> list[dict]:
-    try:
-        response = (
+        resp = (
             client.table("image_assets")
-            .select(
-                "title, ai_prompt, design_data, platform, created_at"
-            )
+            .select("title, ai_prompt, design_data, platform, created_at")
             .order("created_at", desc=True)
             .limit(limit)
             .execute()
         )
-
-        rows = response.data or []
-
-    except Exception as exc:
-        print(
-            f"Gagal mengambil riwayat konsep desain: {exc}"
-        )
+        rows = resp.data or []
+    except Exception:
         return []
 
     summaries = []
     seen = set()
-
     for row in rows:
-        design_data = (
-            row.get("design_data")
-            if isinstance(row.get("design_data"), dict)
-            else {}
-        )
+        ddata = row.get("design_data") if isinstance(row.get("design_data"), dict) else {}
+        concept = str(ddata.get("creative_concept") or row.get("ai_prompt") or "").strip()
+        layout_arch = str(ddata.get("layout_architecture") or ddata.get("layout") or "").strip()
+        palette = ddata.get("dominant_colors") or ddata.get("color_palette") or []
+        lighting = str(ddata.get("lighting") or "").strip()
+        camera_angle = str(ddata.get("camera_angle") or "").strip()
 
-        concept = str(
-            design_data.get("creative_concept")
-            or row.get("ai_prompt")
-            or row.get("title")
-            or ""
-        ).strip()
-
-        if not concept:
+        signature = (concept.lower(), layout_arch.lower())
+        if not (concept or layout_arch) or signature in seen:
             continue
-
-        signature = concept.lower()
-
-        if signature in seen:
-            continue
-
         seen.add(signature)
-
-        summaries.append({
-            "platform": row.get("platform"),
-            "creative_concept": concept[:180],
-            "visual_style": str(
-                design_data.get("visual_style") or ""
-            )[:120],
-        })
-
+        summaries.append(
+            {
+                "platform": row.get("platform"),
+                "title": row.get("title"),
+                "creative_concept": concept[:120],
+                "layout_architecture": layout_arch,
+                "dominant_colors": palette[:4] if isinstance(palette, list) else [],
+                "lighting": lighting,
+                "camera_angle": camera_angle,
+            }
+        )
     return summaries[:5]
 
 
-# ============================================================
-# BLUEPRINT HELPERS
-# ============================================================
-
-def _normalize_blueprint(
-    blueprint: dict,
-    platform_key: str,
-) -> dict:
-    if not isinstance(blueprint, dict):
-        raise RuntimeError(
-            f"Blueprint {platform_key} harus berupa JSON object."
-        )
-
+def _normalize_blueprint(blueprint: dict, platform_key: str) -> dict:
+    """Menjaga kelengkapan field kreatif & kompatibilitas dengan quality/video/renderer."""
     normalized = dict(blueprint)
 
-    aspect_ratio = str(
-        normalized.get("aspect_ratio") or ""
-    ).strip()
-
+    default_ratios = {
+        "facebook": "1:1",
+        "instagram": "9:16",
+        "threads": "1:1",
+    }
+    aspect_ratio = str(normalized.get("aspect_ratio") or "").strip()
     if aspect_ratio not in ("1:1", "4:5", "9:16"):
-        aspect_ratio = DEFAULT_ASPECT_RATIOS[platform_key]
-
+        aspect_ratio = default_ratios.get(platform_key, "1:1")
     normalized["aspect_ratio"] = aspect_ratio
 
-    text_fields = (
-        "creative_concept",
-        "visual_style",
-        "object_composition",
-        "background_direction",
-        "lighting",
-        "camera_angle",
-        "image_generation_prompt",
-    )
+    layout_arch = str(
+        normalized.get("layout_architecture") or normalized.get("layout") or ""
+    ).strip().lower()
+    if layout_arch not in LAYOUT_ARCHITECTURES:
+        layout_arch = "lifestyle_split_warm"
+    normalized["layout_architecture"] = layout_arch
+    normalized["layout"] = str(normalized.get("layout") or layout_arch)
+    normalized["visual_source"] = str(normalized.get("visual_source") or "ai_generated")
 
-    for field in text_fields:
-        normalized[field] = str(
-            normalized.get(field) or ""
-        ).strip()
-
-    if not normalized["creative_concept"]:
-        normalized["creative_concept"] = (
-            f"Premium product campaign - {platform_key}"
-        )
-
-    raw_colors = (
-        normalized.get("dominant_colors")
-        or normalized.get("color_palette")
-        or []
-    )
-
-    if not isinstance(raw_colors, list):
-        raw_colors = []
-
-    colors = [
-        str(color).strip()
-        for color in raw_colors
-        if (
-            isinstance(color, str)
-            and HEX_COLOR_RE.match(color.strip())
-        )
+    raw_colors = normalized.get("dominant_colors") or normalized.get("color_palette") or []
+    valid_colors = [
+        str(c).strip()
+        for c in raw_colors
+        if isinstance(c, str) and _HEX_COLOR_RE.match(c.strip())
     ]
+    fallback_palette = DEFAULT_PALETTES_BY_LAYOUT[layout_arch]
+    while len(valid_colors) < 4:
+        valid_colors.append(fallback_palette[len(valid_colors)])
+    normalized["dominant_colors"] = valid_colors[:4]
+    normalized["color_palette"] = valid_colors[:4]
 
-    normalized["dominant_colors"] = colors[:4]
-    normalized["color_palette"] = colors[:4]
+    if not normalized.get("creative_concept"):
+        normalized["creative_concept"] = layout_arch.replace("_", " ").title()
+    if not normalized.get("visual_concept"):
+        normalized["visual_concept"] = (
+            f"{normalized['creative_concept']} — "
+            f"{normalized.get('visual_style') or normalized.get('object_composition') or ''}"
+        ).strip(" —")
+    if not normalized.get("background_style"):
+        normalized["background_style"] = str(
+            normalized.get("background_direction") or layout_arch
+        )
 
-    normalized["headline"] = ""
-    normalized["supporting_text"] = ""
-    normalized["cta"] = ""
-    normalized["badge_text"] = ""
-
-    normalized["typography_style"] = "modern_editorial"
-    normalized["promo_layout"] = "none"
-    normalized["layout_architecture"] = "product_campaign"
-    normalized["layout"] = "product_campaign"
+    motifs = normalized.get("background_motifs")
+    if not isinstance(motifs, list):
+        normalized["background_motifs"] = ["radial_glow"]
 
     return normalized
 
+def run_design_agent(run_id: UUID, revision_context: dict | None = None) -> dict:
+    """
+    Design Agent:
+    1. Membaca hasil Research dan Copywriter.
+    2. Membuat tiga blueprint desain.
+    3. Menyimpan blueprint ke agent_tasks.
+    4. Menyimpan tiga aset desain ke image_assets.
+    """
 
-def _build_pillow_blueprint(
-    platform_key: str,
-    product_name: str,
-    category: str,
-    copywriter_data: dict,
-) -> dict:
-    category_lower = str(category or "").lower()
-
-    if any(
-        word in category_lower
-        for word in ("fashion", "pakaian", "baju", "tas", "sepatu")
-    ):
-        palette_key = "fashion"
-    elif any(
-        word in category_lower
-        for word in ("beauty", "kecantikan", "skincare", "kosmetik")
-    ):
-        palette_key = "beauty"
-    elif any(
-        word in category_lower
-        for word in ("elektronik", "gadget", "teknologi")
-    ):
-        palette_key = "electronics"
-    elif any(
-        word in category_lower
-        for word in ("rumah", "home", "dapur", "perabot")
-    ):
-        palette_key = "home"
-    elif any(
-        word in category_lower
-        for word in ("makanan", "minuman", "food")
-    ):
-        palette_key = "food"
-    else:
-        palette_key = "default"
-
-    headline, supporting = _extract_copywriting(
-        copywriter_data,
-        platform_key,
-        product_name,
-    )
-
-    return {
-        "aspect_ratio": DEFAULT_ASPECT_RATIOS[platform_key],
-        "creative_concept": (
-            f"Modern elegant product composition - {platform_key}"
-        ),
-        "visual_style": "Modern elegant editorial product campaign",
-        "object_composition": (
-            "Centered product composition with generous breathing space"
-        ),
-        "background_direction": (
-            "Elegant gradient background with subtle decorative shapes"
-        ),
-        "lighting": "Soft studio lighting",
-        "camera_angle": "Natural product perspective",
-        "dominant_colors": PILLOW_COLORS[palette_key],
-        "color_palette": PILLOW_COLORS[palette_key],
-        "image_generation_prompt": "",
-        "headline": headline,
-        "supporting_text": supporting,
-        "cta": "",
-        "badge_text": "",
-        "typography_style": "modern_editorial",
-        "promo_layout": "none",
-        "layout_architecture": "pillow_editorial",
-        "layout": "pillow_editorial",
-        "visual_source": "pillow_generated",
-        "render_mode": "pillow_composition",
-        "visual_provider_strategy": "pillow_fallback",
-    }
-
-
-def _build_revision_instruction(
-    revision_context: dict | None,
-) -> str:
-    if not revision_context:
-        return "Tidak ada instruksi revisi khusus."
-
-    if not isinstance(revision_context, dict):
-        raise RuntimeError(
-            "revision_context harus berupa JSON object."
-        )
-
-    reason = str(
-        revision_context.get("reason") or ""
-    ).strip()
-
-    sections = revision_context.get(
-        "affected_sections",
-        [],
-    )
-
-    if not isinstance(sections, list):
-        sections = []
-
-    return f"""
-DESIGN REVISION REQUEST
-
-Alasan:
-{reason or "Perbaiki hasil desain sesuai pemeriksaan Quality Agent."}
-
-Bagian:
-{json.dumps(sections, ensure_ascii=False)}
-
-Jangan mengubah identitas produk.
-Jangan menambahkan klaim yang tidak terverifikasi.
-"""
-
-
-# ============================================================
-# AI PROMPTS
-# ============================================================
-
-def _build_image_generation_prompt(
-    blueprint: dict,
-    product_name: str,
-) -> str:
-    return f"""
-You are a senior commercial product photographer.
-
-Create one polished premium commercial product photograph.
-
-PRODUCT:
-{product_name}
-
-CREATIVE CONCEPT:
-{blueprint.get("creative_concept", "")}
-
-ART DIRECTION:
-{blueprint.get("visual_style", "")}
-
-COMPOSITION:
-{blueprint.get("object_composition", "")}
-
-BACKGROUND:
-{blueprint.get("background_direction", "")}
-
-LIGHTING:
-{blueprint.get("lighting", "")}
-
-CAMERA:
-{blueprint.get("camera_angle", "")}
-
-VISUAL DIRECTION:
-{blueprint.get("image_generation_prompt", "")}
-
-REFERENCE IMAGE:
-Use the attached image only as product identity reference.
-Preserve the recognizable product shape, proportions, colors,
-materials, textures, patterns, and visible details.
-
-Do not invent product features or accessories.
-Do not substitute the product with another product.
-Create a new photographic environment.
-
-COMPOSITION RULES:
-- Keep the complete product visible.
-- Never crop any part of the product.
-- Keep the product within safe margins.
-- Use realistic commercial photography.
-- Use coherent lighting and natural shadows.
-- Make the product the main subject.
-- Use a visually balanced composition.
-
-Do not add text, typography, CTA, price, discount,
-promotional badge, button, logo, or watermark.
-
-Generate the final image only.
-"""
-
-
-def _generate_product_visual(
-    blueprint: dict,
-    product_name: str,
-    product_image_bytes: bytes,
-    product_image_mime_type: str,
-    platform: str,
-) -> bytes:
-    prompt = _build_image_generation_prompt(
-        blueprint,
-        product_name,
-    )
-
-    generated_bytes = generate_image(
-        prompt=prompt,
-        aspect_ratio=str(
-            blueprint.get("aspect_ratio") or "1:1"
-        ),
-        reference_image_bytes=product_image_bytes,
-        reference_image_mime_type=product_image_mime_type,
-    )
-
-    generated_bytes = _validate_image_bytes(
-        generated_bytes,
-        f"Gambar AI {platform}",
-    )
-
-    print(
-        f"AI image berhasil: {platform} | "
-        f"bytes={len(generated_bytes)}"
-    )
-
-    return generated_bytes
-
-
-# ============================================================
-# DESIGN AGENT
-# ============================================================
-
-def run_design_agent(
-    run_id: UUID,
-    revision_context: dict | None = None,
-) -> dict:
     client = db()
     design_task_id = None
 
     try:
-        # ----------------------------------------------------
-        # 1. AGENT RUN
-        # ----------------------------------------------------
-
+        # Ambil data run untuk mendapatkan product_id
         run_response = (
             client.table("agent_runs")
             .select("id, product_id")
@@ -769,50 +170,22 @@ def run_design_agent(
         run_data = run_response.data
 
         if not run_data:
-            raise RuntimeError(
-                "Agent run tidak ditemukan."
-            )
+            raise RuntimeError("Agent run tidak ditemukan.")
 
         product_id = run_data.get("product_id")
-
-        if not product_id:
-            raise RuntimeError(
-                "Product ID tidak tersedia."
+        product_details = {}
+        product_image_url = None
+        if product_id:
+            prod_resp = (
+                client.table("products")
+                .select("name, category, price, image_url, affiliate_url")
+                .eq("id", product_id)
+                .limit(1)
+                .execute()
             )
-
-        # ----------------------------------------------------
-        # 2. PRODUCT
-        # ----------------------------------------------------
-
-        product_response = (
-            client.table("products")
-            .select(
-                "name, category, price, image_url, affiliate_url"
-            )
-            .eq("id", product_id)
-            .limit(1)
-            .execute()
-        )
-
-        if not product_response.data:
-            raise RuntimeError(
-                "Data produk tidak ditemukan."
-            )
-
-        product_details = product_response.data[0]
-
-        product_name = str(
-            product_details.get("name") or ""
-        ).strip()
-
-        if not product_name:
-            raise RuntimeError(
-                "Nama produk tidak tersedia."
-            )
-
-        # ----------------------------------------------------
-        # 3. AGENT TASKS
-        # ----------------------------------------------------
+            if prod_resp.data:
+                product_details = prod_resp.data[0]
+                product_image_url = product_details.get("image_url")
 
         tasks_response = (
             client.table("agent_tasks")
@@ -826,27 +199,27 @@ def run_design_agent(
         research_task = next(
             (
                 task for task in tasks
-                if task.get("agent_name") == "research"
-                and task.get("status") == "done"
+                if task["agent_name"] == "research"
+                and task["status"] == "done"
             ),
-            None,
+            None
         )
 
         copywriter_task = next(
             (
                 task for task in tasks
-                if task.get("agent_name") == "copywriter"
-                and task.get("status") == "done"
+                if task["agent_name"] == "copywriter"
+                and task["status"] == "done"
             ),
-            None,
+            None
         )
 
         design_task = next(
             (
                 task for task in tasks
-                if task.get("agent_name") == "design"
+                if task["agent_name"] == "design"
             ),
-            None,
+            None
         )
 
         if not research_task:
@@ -865,389 +238,210 @@ def run_design_agent(
             )
 
         design_task_id = design_task["id"]
+        mark_task_running(client, run_id, design_task_id, "design")
 
-        mark_task_running(
-            client,
-            run_id,
-            design_task_id,
-            "design",
+        research_data = research_task["output_data"] or {}
+        copywriter_data = copywriter_task["output_data"] or {}
+        previous_concepts = _extract_recent_concepts(client, limit=8)
+
+        # Cari & verifikasi foto referensi produk (existing -> affiliate og:image -> Google Custom Search)
+        product_name_for_search = (
+            product_details.get("name")
+            or research_data.get("product_name")
+            or ""
         )
-
-        research_data = research_task.get("output_data") or {}
-        copywriter_data = copywriter_task.get("output_data") or {}
-
-        if not isinstance(research_data, dict):
-            raise RuntimeError(
-                "Output Research harus berupa JSON object."
-            )
-
-        if not isinstance(copywriter_data, dict):
-            raise RuntimeError(
-                "Output Copywriter harus berupa JSON object."
-            )
-
-        # ----------------------------------------------------
-        # 4. PRODUCTION REQUIREMENTS
-        # ----------------------------------------------------
-
-        required_platforms = _get_required_design_platforms(
-            client,
-            run_id,
-        )
-
-        if not required_platforms:
-            output_data = {
-                "required_platforms": [],
-                "generated_platforms": [],
-                "reused_platforms": [],
-                "saved_assets": [],
-                "message": (
-                    "Tidak ada platform yang membutuhkan desain "
-                    "berdasarkan production_requirements."
-                ),
-            }
-
-            mark_task_done(
-                client,
-                design_task_id,
-                output_data,
-            )
-
-            return {
-                "agent_name": "design",
-                "status": "done",
-                "output_data": output_data,
-                "saved_assets": [],
-            }
-
-        print(
-            "Design requirements: "
-            f"{required_platforms}"
-        )
-
-        # ----------------------------------------------------
-        # 5. CEK ASET YANG SUDAH READY
-        # ----------------------------------------------------
-
-        existing_ready_assets = {}
-        assets_to_generate = []
-
-        revision_platforms = _get_revision_platforms(
-            revision_context
-        )
-
-        force_regenerate_all = bool(
-            revision_context and not revision_platforms
-        )
-
-        for platform_key in required_platforms:
-            platform = PLATFORM_MAPPING[platform_key]
-
-            existing_asset = _get_existing_ready_asset(
-                client,
-                run_id,
-                platform,
-            )
-
-            should_regenerate = (
-                force_regenerate_all
-                or platform_key in revision_platforms
-            )
-
-            if existing_asset and not should_regenerate:
-                existing_ready_assets[platform_key] = (
-                    existing_asset
-                )
-                print(
-                    f"Reuse design asset: {platform}"
-                )
-            else:
-                assets_to_generate.append(platform_key)
-
-        saved_assets = list(
-            existing_ready_assets.values()
-        )
-
-        if not assets_to_generate:
-            output_data = {
-                "required_platforms": required_platforms,
-                "generated_platforms": [],
-                "reused_platforms": list(
-                    existing_ready_assets.keys()
-                ),
-                "saved_assets": saved_assets,
-                "message": (
-                    "Semua desain yang diwajibkan sudah tersedia "
-                    "dan berstatus ready. Tidak perlu generate ulang."
-                ),
-            }
-
-            mark_task_done(
-                client,
-                design_task_id,
-                output_data,
-            )
-
-            return {
-                "agent_name": "design",
-                "status": "done",
-                "output_data": output_data,
-                "saved_assets": saved_assets,
-            }
-
-        print(
-            "Platform yang perlu dibuat: "
-            f"{assets_to_generate}"
-        )
-
-        # ----------------------------------------------------
-        # 6. HISTORY
-        # ----------------------------------------------------
-
-        previous_concepts = _extract_recent_concepts(
-            client,
-            limit=8,
-        )
-
-        # ----------------------------------------------------
-        # 7. PRODUCT IMAGE REFERENCE
-        # ----------------------------------------------------
-
         image_ref = resolve_product_image_reference(
             client=client,
-            product_id=str(product_id),
-            product_name=product_name,
+            product_id=str(product_id) if product_id else None,
+            product_name=str(product_name_for_search),
             affiliate_url=product_details.get("affiliate_url"),
-            existing_image_url=product_details.get("image_url"),
+            existing_image_url=product_image_url,
             category=product_details.get("category"),
         )
+        product_image_url = image_ref.get("image_url") or product_image_url
+        product_image_bytes = image_ref.get("image_bytes")
+        product_image_mime_type = _detect_image_mime_type(product_image_bytes)
+        if product_image_url:
+            product_details["image_url"] = product_image_url
 
-        if not isinstance(image_ref, dict):
-            raise RuntimeError(
-                "Product Image Finder gagal mendapatkan referensi."
-            )
-
-        product_image_bytes = _validate_image_bytes(
-            image_ref.get("image_bytes"),
-            "Foto referensi produk",
+        vision_note = (
+            "Foto referensi produk asli DILAMPIRKAN bersama prompt ini. Amati warna, bentuk, material, dan nuansa foto tersebut agar palet warna dominan, pencahayaan, dan konsep desainmu selaras dengan tampilan produk aslinya."
+            if product_image_bytes
+            else "Foto referensi produk belum tersedia; buat konsep desain yang tetap kuat dan selaras dengan kategori produk."
         )
-
-        product_image_mime_type = (
-            _detect_image_mime_type(
-                product_image_bytes
-            )
-        )
-
-        product_details["image_url"] = (
-            image_ref.get("image_url")
-            or product_details.get("image_url")
-        )
-
-        print(
-            f"Foto referensi produk siap: {product_name}"
-        )
-
-        # ----------------------------------------------------
-        # 8. GENERATE BLUEPRINT HANYA UNTUK YANG DIPERLUKAN
-        # ----------------------------------------------------
-
-        revision_instruction = _build_revision_instruction(
-            revision_context
-        )
-
-        blueprint_schema = {}
-
-        for platform_key in assets_to_generate:
-            blueprint_schema[platform_key] = {
-                "aspect_ratio": DEFAULT_ASPECT_RATIOS[platform_key],
-                "creative_concept": "",
-                "visual_style": "",
-                "object_composition": "",
-                "background_direction": "",
-                "lighting": "",
-                "camera_angle": "",
-                "dominant_colors": [
-                    "#263746",
-                    "#526B7B",
-                ],
-                "image_generation_prompt": "",
-            }
 
         prompt = f"""
-Kamu adalah Creative Art Director untuk kampanye produk.
+Kamu adalah Autonomous Creative Art Director & Design Agent untuk sistem Shopee Affiliate.
+Tugasmu adalah mengambil KEPUTUSAN KREATIF SENDIRI yang segar dan tidak template-an untuk produk berikut.
 
-Buat blueprint visual hanya untuk platform berikut:
-{json.dumps(assets_to_generate, ensure_ascii=False)}
-
-DATA PRODUK:
+Data produk terverifikasi:
 {json.dumps(product_details, ensure_ascii=False)}
 
-DATA RESEARCH:
+Panduan referensi visual:
+{vision_note}
+
+Informasi riset produk:
 {json.dumps(research_data, ensure_ascii=False)}
 
-COPYWRITER:
+KONTEKS REVISI QUALITY:
+{json.dumps(revision_context or {}, ensure_ascii=False)}
+
+Konten copywriting (soft selling):
 {json.dumps(copywriter_data, ensure_ascii=False)}
 
-RIWAYAT KONSEP:
+Riwayat konsep desain sebelumnya (DILARANG mengulang konsep, palet warna dominan, lighting, atau layout yang sama jika sudah pernah dipakai):
 {json.dumps(previous_concepts, ensure_ascii=False)}
 
-REVISI:
-{revision_instruction}
+Panduan inspirasi konsep berdasarkan kategori / karakter produk (kamu boleh berinovasi dan menyesuaikan secara kreatif):
+- Skincare / Kecantikan / Kosmetik -> Premium beauty campaign (layout_architecture: "premium_beauty_editorial")
+- Peralatan dapur / Masak / Minuman -> Lifestyle photography (layout_architecture: "lifestyle_split_warm")
+- Fashion / Pakaian / Tas / Sepatu -> Editorial fashion (layout_architecture: "editorial_fashion_magazine")
+- Elektronik / Gadget / Audio / Aksesoris Tech -> Futuristic product advertising (layout_architecture: "futuristic_tech_hud")
+- Perlengkapan rumah / Kamar / Dekorasi -> Cozy lifestyle (layout_architecture: "cozy_home_card")
+- Produk murah / Kebutuhan harian / Impulsif -> Creative promotional campaign (layout_architecture: "creative_promo_pop")
 
-Buat desain modern, elegan, dan sesuai karakter kategori produk.
-Hindari konsep generik dan variasikan komposisi visual.
+Untuk SETIAP platform (facebook 1:1, instagram 9:16, threads 1:1), tentukan keputusan kreatif secara mandiri pada 8 dimensi berikut:
+1. "object_composition": komposisi fotografi produk full-bleed, produk besar dan dominan, framing editorial bebas/asimetris. DILARANG memakai product card, frame kotak, border, panel, atau mockup kartu.
+2. "dominant_colors": array 4 warna hex kontras & harmonis dengan format [background_primary, background_secondary_atau_surface, accent_color, text_primary] (WAJIB kontras teks tinggi agar mudah dibaca!).
+3. "background_direction": suasana fotografi sinematik/editorial yang menyatu dengan foto produk. Hindari frame, garis tepi, panel, card, badge, dan ornamen berbentuk kotak. Motif hanya berupa cahaya, bayangan, tekstur, bokeh, atau elemen organik yang natural.
+4. "lighting": pilih 1 dari ["soft_studio_rim", "warm_golden_sunbeam", "neon_cyber_glow", "high_key_bright", "diffused_editorial"].
+5. "camera_angle": pilih 1 dari ["eye_level_hero", "flatlay_top_down", "45_degree_three_quarter", "low_angle_monumental", "macro_detail_crop"].
+6. "typography_style": pilih 1 dari ["editorial_bold", "clean_modern", "tech_condensed", "playful_pop", "serif_luxury"].
+7. "visual_style": deskripsi gaya visual premium, modern, elegan, dan sesuai kategori produk.
+8. "promo_layout": penempatan headline dan supporting text secara editorial di ruang negatif; tanpa badge promosi dan tanpa kotak teks.
+Dan pilih "layout_architecture" dari salah satu:
+["premium_beauty_editorial", "lifestyle_split_warm", "editorial_fashion_magazine", "futuristic_tech_hud", "cozy_home_card", "creative_promo_pop"]
+(Berikan variasi komposisi atau nuansa yang cocok untuk karakter masing-masing platform Facebook, Instagram Story, dan Threads, dan JANGAN mengulang konsep dari riwayat di atas).
 
-Jangan mengarang fakta, fitur, bahan, ukuran, atau manfaat produk.
-Jangan meminta gambar AI menambahkan teks atau CTA.
-Jaga seluruh bagian produk agar tidak terpotong.
+Ketentuan wajib:
+- Gunakan HANYA fakta produk terverifikasi; DILARANG mengarang harga, persentase diskon fiktif, klaim medis/berlebihan, atau merek/logo palsu.
+- Headline dan supporting_text singkat, elegan, natural, mudah dibaca.
+- Produk harus memenuhi perhatian visual; teks ditempatkan pada ruang negatif.
+- Tidak boleh ada frame kotak, card, border, mockup, badge, stiker, atau tombol CTA.
+- Jangan gunakan badge_text, label promo, stiker, tombol, panel, frame, atau card. Isi badge_text dengan string kosong.
+- "image_generation_prompt": deskripsi bahasa Inggris untuk foto kampanye produk full-bleed, tanpa teks/huruf, tanpa frame/card/border, produk besar dan dominan.
 
-FORMAT:
-facebook = 1:1
-instagram = 9:16
-threads = 1:1
-
-Setiap blueprint harus memiliki konsep, gaya visual,
-komposisi, background, lighting, camera angle,
-dominant_colors, dan image_generation_prompt.
-
-Keluarkan JSON valid dengan struktur berikut.
-Gunakan hanya key yang diminta:
-
-{json.dumps(blueprint_schema, ensure_ascii=False, indent=2)}
+Keluarkan JSON valid sesuai skema tepat berikut:
+{{
+  "facebook": {{
+    "aspect_ratio": "1:1",
+    "creative_concept": "",
+    "layout_architecture": "",
+    "object_composition": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
+    "color_palette": ["#...", "#...", "#...", "#..."],
+    "background_direction": "",
+    "background_motifs": ["radial_glow"],
+    "lighting": "",
+    "camera_angle": "",
+    "typography_style": "",
+    "visual_style": "",
+    "promo_layout": "",
+    "badge_text": "",
+    "headline": "",
+    "supporting_text": "",
+    "cta": "",
+    "visual_concept": "",
+    "background_style": "",
+    "layout": "",
+    "image_generation_prompt": ""
+  }},
+  "instagram": {{
+    "aspect_ratio": "9:16",
+    "creative_concept": "",
+    "layout_architecture": "",
+    "object_composition": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
+    "color_palette": ["#...", "#...", "#...", "#..."],
+    "background_direction": "",
+    "background_motifs": ["radial_glow"],
+    "lighting": "",
+    "camera_angle": "",
+    "typography_style": "",
+    "visual_style": "",
+    "promo_layout": "",
+    "badge_text": "",
+    "headline": "",
+    "supporting_text": "",
+    "cta": "",
+    "visual_concept": "",
+    "background_style": "",
+    "layout": "",
+    "image_generation_prompt": ""
+  }},
+  "threads": {{
+    "aspect_ratio": "1:1",
+    "creative_concept": "",
+    "layout_architecture": "",
+    "object_composition": "",
+    "dominant_colors": ["#...", "#...", "#...", "#..."],
+    "color_palette": ["#...", "#...", "#...", "#..."],
+    "background_direction": "",
+    "background_motifs": ["radial_glow"],
+    "lighting": "",
+    "camera_angle": "",
+    "typography_style": "",
+    "visual_style": "",
+    "promo_layout": "",
+    "badge_text": "",
+    "headline": "",
+    "supporting_text": "",
+    "cta": "",
+    "visual_concept": "",
+    "background_style": "",
+    "layout": "",
+    "image_generation_prompt": ""
+  }}
+}}
 """
 
-        design_data = {}
-        blueprint_provider = "gemini"
+        system_instruction = """
+Kamu adalah Creative Art Director senior untuk kampanye sosial media e-commerce.
+Setiap keputusan warna, pencahayaan, sudut kamera, tipografi, dan tata letak harus terasa unik, modern, berkarakter sesuai produk, dan tidak pernah mengulang konsep sebelumnya.
+Jangan mengarang fakta, harga, atau diskon produk.
+Keluarkan JSON valid tanpa markdown.
+"""
 
-        try:
-            design_data = generate_json(
-                prompt=prompt,
-                system_instruction=(
-                    "You are a senior commercial product "
-                    "photography art director. Return valid JSON only."
-                ),
-                image_bytes=product_image_bytes,
-                image_mime_type=product_image_mime_type,
-            )
+        design_data = generate_json(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            image_bytes=product_image_bytes,
+            image_mime_type=product_image_mime_type,
+        )
 
-            if not isinstance(design_data, dict):
+        if not isinstance(design_data, dict):
+            raise RuntimeError("Output Design Agent harus berupa objek JSON.")
+
+        for platform_key in ("facebook", "instagram", "threads"):
+            bp = design_data.get(platform_key)
+            if isinstance(bp, dict):
+                design_data[platform_key] = _normalize_blueprint(bp, platform_key)
+
+        # Simpan blueprint ke agent_tasks
+        mark_task_done(client, design_task_id, design_data)
+
+        # Mapping nama platform dan rasio
+        platform_mapping = {
+            "facebook": "facebook",
+            "instagram": "instagram_story",
+            "threads": "threads"
+        }
+
+        
+        # Simpan, render, dan upload image_assets
+        saved_assets = []
+
+        for key, platform in platform_mapping.items():
+            blueprint = design_data.get(key)
+
+            if not isinstance(blueprint, dict):
                 raise RuntimeError(
-                    "Blueprint AI bukan JSON object."
+                    f"Blueprint {key} tidak valid."
                 )
-
-            for platform_key in assets_to_generate:
-                if not isinstance(
-                    design_data.get(platform_key),
-                    dict,
-                ):
-                    raise RuntimeError(
-                        f"Blueprint {platform_key} tidak tersedia."
-                    )
-
-                design_data[platform_key] = _normalize_blueprint(
-                    design_data[platform_key],
-                    platform_key,
-                )
-
-        except Exception as exc:
-            blueprint_provider = "local_pillow"
-
-            print(
-                "Gemini blueprint gagal. "
-                "Menggunakan blueprint lokal: "
-                f"{str(exc)[:300]}"
-            )
-
-            design_data = {}
-
-            for platform_key in assets_to_generate:
-                design_data[platform_key] = (
-                    _build_pillow_blueprint(
-                        platform_key=platform_key,
-                        product_name=product_name,
-                        category=product_details.get("category"),
-                        copywriter_data=copywriter_data,
-                    )
-                )
-
-        # ----------------------------------------------------
-        # 9. GENERATE / PILLOW FALLBACK
-        # ----------------------------------------------------
-
-        generated_platforms = []
-
-        for key in assets_to_generate:
-            platform = PLATFORM_MAPPING[key]
-            blueprint = design_data[key]
-
-            headline, supporting = _extract_copywriting(
-                copywriter_data,
-                key,
-                product_name,
-            )
-
-            blueprint["headline"] = headline
-            blueprint["supporting_text"] = supporting
-            blueprint["cta"] = ""
-            blueprint["badge_text"] = ""
-
-            generated_image_bytes = None
-            visual_source = "pillow_generated"
-
-            if blueprint_provider == "gemini":
-                try:
-                    print(
-                        f"Memulai AI Image Generation: {platform}"
-                    )
-
-                    generated_image_bytes = (
-                        _generate_product_visual(
-                            blueprint=blueprint,
-                            product_name=product_name,
-                            product_image_bytes=product_image_bytes,
-                            product_image_mime_type=product_image_mime_type,
-                            platform=platform,
-                        )
-                    )
-
-                    visual_source = "ai_generated"
-
-                except Exception as exc:
-                    print(
-                        f"AI image gagal untuk {platform}. "
-                        "Mengaktifkan Pillow fallback: "
-                        f"{str(exc)[:300]}"
-                    )
-
-                    generated_image_bytes = None
-                    visual_source = "pillow_generated"
-
-            blueprint["visual_source"] = visual_source
-
-            blueprint["visual_provider_strategy"] = (
-                "gemini_primary_cloudflare_fallback_pillow"
-                if visual_source == "ai_generated"
-                else "pillow_fallback"
-            )
-
-            blueprint["render_mode"] = (
-                "full_bleed_image_only"
-                if visual_source == "ai_generated"
-                else "pillow_composition"
-            )
-
-            blueprint["visual_source_mime_type"] = (
-                _detect_image_mime_type(generated_image_bytes)
-                if generated_image_bytes
-                else "image/png"
-            )
-
-            # ------------------------------------------------
-            # 10. SAVE IMAGE ASSET
-            # ------------------------------------------------
 
             ai_summary = (
                 f"{blueprint.get('creative_concept', '')} | "
+                f"{blueprint.get('layout_architecture', '')} | "
                 f"{blueprint.get('visual_style', '')}"
             ).strip(" |")
 
@@ -1256,30 +450,33 @@ Gunakan hanya key yang diminta:
                 "product_id": product_id,
                 "platform": platform,
                 "aspect_ratio": blueprint.get(
-                    "aspect_ratio",
-                    DEFAULT_ASPECT_RATIOS[key],
+                    "aspect_ratio", "1:1"
                 ),
                 "title": blueprint.get(
-                    "creative_concept"
-                ) or f"Product Visual - {key.title()}",
-                "ai_prompt": ai_summary,
+                    "headline", key.title()
+                ),
+                "ai_prompt": ai_summary or blueprint.get("visual_concept", ""),
                 "design_data": blueprint,
-                "status": "draft",
+                "status": "draft"
             }
 
-            existing_asset = _get_existing_asset(
-                client,
-                run_id,
-                platform,
+            existing_response = (
+                client.table("image_assets")
+                .select("id")
+                .eq("run_id", str(run_id))
+                .eq("platform", platform)
+                .execute()
             )
 
-            if existing_asset:
-                asset_id = existing_asset["id"]
+            existing_assets = existing_response.data or []
 
-                client.table("image_assets").update(
-                    asset_payload
-                ).eq("id", asset_id).execute()
-
+            if existing_assets:
+                asset_response = (
+                    client.table("image_assets")
+                    .update(asset_payload)
+                    .eq("id", existing_assets[0]["id"])
+                    .execute()
+                )
             else:
                 asset_response = (
                     client.table("image_assets")
@@ -1287,56 +484,84 @@ Gunakan hanya key yang diminta:
                     .execute()
                 )
 
-                if not asset_response.data:
-                    raise RuntimeError(
-                        f"Gagal menyimpan image asset: {platform}"
-                    )
-
-                asset_id = asset_response.data[0]["id"]
-
-            if not asset_id:
+            if not asset_response.data:
                 raise RuntimeError(
-                    f"Asset ID tidak tersedia: {platform}"
+                    f"Gagal menyimpan image asset: {platform}"
                 )
 
-            # ------------------------------------------------
-            # 11. RENDER FINAL IMAGE
-            # ------------------------------------------------
+            # Ambil ID aset yang sudah tersimpan
+            asset_id = asset_response.data[0]["id"]
 
-            local_path = render_design(
-                asset_id=UUID(str(asset_id)),
-                design_data=blueprint,
-                ai_product_visual_bytes=generated_image_bytes,
-                product_reference_bytes=(
-                    product_image_bytes
-                    if visual_source == "pillow_generated"
-                    else None
-                ),
+            # Buat visual produk baru dengan foto Shopee sebagai REFERENSI Gemini.
+            # Foto asli tidak akan ditempel langsung ke hasil desain.
+            image_generation_prompt = f"""
+Create a premium commercial product photograph based on the
+provided reference image. The reference image is for product
+identity only, not for copying the original photograph.
+
+CREATIVE CONCEPT:
+{blueprint.get("creative_concept", "")}
+
+VISUAL STYLE:
+{blueprint.get("visual_style", "")}
+
+BACKGROUND DIRECTION:
+{blueprint.get("background_direction", "")}
+
+OBJECT COMPOSITION:
+{blueprint.get("object_composition", "")}
+
+LIGHTING:
+{blueprint.get("lighting", "")}
+
+CAMERA ANGLE:
+{blueprint.get("camera_angle", "")}
+
+COLOR PALETTE:
+{json.dumps(blueprint.get("dominant_colors", []), ensure_ascii=False)}
+
+PRODUCT PRESERVATION:
+- Use the reference image only to understand the actual product.
+- Generate a completely new commercial product photograph.
+- Preserve recognizable product identity, shape, color, material,
+  pattern, proportions, and important details as closely as possible.
+- Do not replace the product with a different product.
+- Do not invent product features, accessories, labels, or branding.
+- Do not reproduce or reuse the original image background or composition.
+- Create a new environment that follows the selected creative concept.
+- Create a full-bleed editorial advertising photograph that fills the entire canvas edge-to-edge.
+- Make the product large, visually dominant, elegant, and naturally integrated into the scene.
+- Use an art-directed lifestyle/studio environment, cinematic light, natural shadows, and generous negative space for later typography.
+- No card, product frame, rectangular panel, border, mockup, badge, sticker, button, or boxed composition.
+- Do not crop essential product identity/details; keep the product recognizable.
+- Do not include text, letters, numbers, logos, or watermarks.
+- Do not include promotional badges or typography.
+
+Generate the product visual only.
+"""
+
+            ai_product_visual_bytes = generate_image(
+                prompt=image_generation_prompt,
+                aspect_ratio=str(blueprint.get("aspect_ratio") or "1:1"),
+                reference_image_bytes=product_image_bytes,
+                reference_image_mime_type=product_image_mime_type,
             )
 
-            if not local_path:
-                raise RuntimeError(
-                    f"Renderer tidak menghasilkan file: {platform}"
-                )
+            # Renderer hanya menerima gambar hasil generasi AI, bukan foto Shopee.
+            local_path = render_design(
+                asset_id=UUID(asset_id),
+                design_data=blueprint,
+                ai_product_visual_bytes=ai_product_visual_bytes,
+                product_reference_bytes=product_image_bytes,
+            )
 
-            # ------------------------------------------------
-            # 12. UPLOAD STORAGE
-            # ------------------------------------------------
-
+            # Upload PNG ke Supabase Storage
             storage_path = upload_image(
                 asset_id=asset_id,
-                local_path=local_path,
+                local_path=local_path
             )
 
-            if not storage_path:
-                raise RuntimeError(
-                    f"Upload gambar gagal: {platform}"
-                )
-
-            # ------------------------------------------------
-            # 13. GET UPDATED ASSET
-            # ------------------------------------------------
-
+            # Ambil data terbaru setelah upload
             updated_asset = (
                 client.table("image_assets")
                 .select("*")
@@ -1345,105 +570,22 @@ Gunakan hanya key yang diminta:
                 .execute()
             )
 
-            if not updated_asset.data:
-                raise RuntimeError(
-                    f"Gagal mengambil aset terbaru: {platform}"
-                )
-
-            saved_assets.append(
-                updated_asset.data
-            )
-
-            generated_platforms.append(key)
+            saved_assets.append(updated_asset.data)
 
             print(
-                f"Design selesai: {platform} | "
-                f"source={visual_source} | "
-                f"storage={storage_path}"
+                f"Design asset selesai: {platform} | {storage_path}"
             )
-
-        # ----------------------------------------------------
-        # 14. VALIDATE ASSETS
-        # ----------------------------------------------------
-
-        completed_platforms = {
-            asset.get("platform")
-            for asset in saved_assets
-        }
-
-        expected_platforms = {
-            PLATFORM_MAPPING[key]
-            for key in required_platforms
-        }
-
-        if not expected_platforms.issubset(
-            completed_platforms
-        ):
-            missing = (
-                expected_platforms - completed_platforms
-            )
-
-            raise RuntimeError(
-                "Aset desain belum lengkap: "
-                f"{sorted(missing)}"
-            )
-
-        # ----------------------------------------------------
-        # 15. COMPLETE TASK
-        # ----------------------------------------------------
-
-        output_data = {
-            "required_platforms": required_platforms,
-            "generated_platforms": generated_platforms,
-            "reused_platforms": list(
-                existing_ready_assets.keys()
-            ),
-            "blueprint_provider": blueprint_provider,
-            "design_data": design_data,
-            "saved_assets": saved_assets,
-        }
-
-        mark_task_done(
-            client,
-            design_task_id,
-            output_data,
-        )
-
-        print(
-            "Design Agent selesai | "
-            f"generated={len(generated_platforms)} | "
-            f"reused={len(existing_ready_assets)}"
-        )
 
         return {
             "agent_name": "design",
             "status": "done",
-            "output_data": output_data,
-            "saved_assets": saved_assets,
+            "output_data": design_data,
+            "saved_assets": saved_assets
         }
 
-    except Exception as exc:
-        error_message = str(exc)
-
-        print(
-            f"Design Agent gagal: {error_message}"
-        )
-
-        if design_task_id:
-            try:
-                mark_task_failed(
-                    client,
-                    run_id,
-                    "design",
-                    error_message,
-                    task_id=design_task_id,
-                )
-            except Exception as task_error:
-                print(
-                    "Gagal memperbarui status Design task: "
-                    f"{task_error}"
-                )
+    except Exception as e:
+        mark_task_failed(client, run_id, "design", str(e), task_id=design_task_id)
 
         raise RuntimeError(
-            f"Design Agent gagal: {error_message}"
-        ) from exc
+            f"Design Agent gagal: {str(e)}"
+        ) from e

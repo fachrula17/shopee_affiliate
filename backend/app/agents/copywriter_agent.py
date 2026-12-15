@@ -485,6 +485,8 @@ def run_copywriter_agent(
             "copywriter_instructions": analyze_data.get(
                 "copywriter_instructions", {}
             ),
+            # Tren Indonesia dan topik populer menjadi konteks editorial Threads.
+            "trend_analysis": analyze_data.get("trend_analysis", {}),
             "platform_strategy": platform_strategy,
         }
 
@@ -538,43 +540,69 @@ PERSONA:
 - Jangan menciptakan testimoni palsu.
 
 ==================================================
-KHUSUS THREADS
+KHUSUS THREADS — TREND-LED STORYTELLING
 ==================================================
 
-Buat rangkaian storytelling:
+TUJUAN:
+Buat percakapan yang terasa seperti pengguna Threads sungguhan,
+bukan iklan yang disamarkan. Topik yang sedang ramai harus menjadi
+fondasi cerita dari Main Post sampai komentar kelima.
 
-MAIN_POST:
-- Hook kuat dan natural.
-- Membuat orang tertarik membaca kelanjutan.
-- Tidak langsung menjadi iklan.
-- Mengandung konteks cerita yang relatable.
+PEMILIHAN TOPIK:
+- Prioritaskan topik Indonesia yang aktual dari trend_analysis.indonesia_trends,
+  trend_analysis.trending_topics, dan trend_analysis.news_trends bila tersedia.
+- Pilih topik yang relevan secara wajar dengan kehidupan/audience produk.
+- Jangan memaksakan produk ke tren yang tidak relevan.
+- Jangan menyebut sesuatu viral/trending jika bukti tren tidak tersedia.
+- Jika data tren kosong atau tidak meyakinkan, gunakan topik keseharian
+  yang relatable dan jangan mengklaimnya sedang viral.
+- Jangan mengarang peristiwa, kutipan, angka, atau opini publik.
 
-COMMENT 1:
-- Mengembangkan situasi atau kebutuhan.
+MAIN POST:
+- Mulai dari pengalaman/situasi sehari-hari, pengamatan, cerita singkat,
+  dilema ringan, atau pertanyaan yang memancing pendapat.
+- Fokus pada topik tren atau percakapan, BUKAN produk.
+- DILARANG menyebut nama produk, harga, diskon, link, atau ajakan membeli.
+- Jangan membuat pengalaman pribadi palsu. Gunakan framing pengamatan,
+  pertanyaan, atau situasi hipotetis bila tidak ada pengalaman nyata.
+- Tutup dengan pertanyaan terbuka agar audience terdorong berkomentar.
 
-COMMENT 2:
-- Memperjelas masalah atau alasan produk relevan.
+KOMENTAR 1:
+- Sambung langsung dari Main Post, tambah detail atau sudut pandang.
+- Jangan memperkenalkan produk atau harga.
 
-COMMENT 3:
-- Memperkenalkan produk secara natural.
+KOMENTAR 2:
+- Kembangkan percakapan, berikan dilema/pendapat alternatif,
+  atau pertanyaan lanjutan yang mengundang balasan.
+- Jangan memperkenalkan produk atau harga.
 
-COMMENT 4:
-- Menjelaskan manfaat berdasarkan fakta Research.
-- Jangan mengarang pengalaman penggunaan.
+KOMENTAR 3:
+- Buat jembatan yang masuk akal dari topik cerita menuju kebutuhan
+  atau konteks yang relevan dengan kategori produk.
+- Baru boleh memperkenalkan produk secara natural jika relevan.
+- Jangan menyebut harga.
 
-COMMENT 5:
-- Soft CTA.
-- Wajib menyertakan link affiliate persis:
-  {affiliate_url}
-- Hashtag relevan ditempatkan paling akhir.
+KOMENTAR 4:
+- Lanjutkan konteks komentar 3 dan jelaskan detail/kegunaan produk
+  hanya berdasarkan fakta Research Agent.
+- Jangan mengarang pengalaman penggunaan, hasil, atau spesifikasi.
+- Tetap terdengar seperti percakapan, bukan katalog.
 
-PENTING:
-- Tepat satu status utama.
-- Tepat lima komentar.
-- Setiap bagian harus tersambung secara logis.
-- Jangan mengulang kalimat yang sama.
-- Jangan membuat setiap komentar seperti iklan terpisah.
-- Usahakan setiap bagian ringkas dan sesuai batas platform.
+KOMENTAR 5:
+- Tutup rangkaian cerita secara natural.
+- Ajak audience berbagi pendapat/pengalaman atau menjawab pertanyaan.
+- Sisipkan link affiliate persis seperti yang diberikan.
+- Link wajib berada di komentar 5, bukan Main Post.
+
+KETERHUBUNGAN:
+- Komentar 1–5 wajib merupakan satu rangkaian yang saling menyambung.
+- Jangan mengulang hook, ide, atau kalimat dari bagian sebelumnya.
+- Hindari transisi mendadak dari topik viral ke promosi.
+- Jangan menjadikan setiap komentar sebagai iklan tersendiri.
+- Main Post dan komentar 1–2 harus tetap bernilai walau pembaca belum
+  mengetahui produk yang akan dibahas.
+- Buat percakapan yang mengundang balasan, bukan sekadar meminta like.
+- Tepat satu Main Post dan tepat lima komentar berurutan.
 
 ==================================================
 INSTAGRAM FEED
