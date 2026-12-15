@@ -948,6 +948,7 @@ def generate_json(
     system_instruction: str | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
+    max_output_tokens: int | None = None,
 ) -> dict | list:
 
     raw = generate_text(
@@ -956,6 +957,7 @@ def generate_json(
         response_mime_type="application/json",
         image_bytes=image_bytes,
         image_mime_type=image_mime_type,
+        max_output_tokens=max_output_tokens,
     )
 
     cleaned = _strip_markdown_fences(raw)
@@ -976,7 +978,6 @@ def generate_json(
         )
 
     return result
-
 
 # =========================================================
 # GEMINI IMAGE GENERATION + CLOUDFLARE FALLBACK
