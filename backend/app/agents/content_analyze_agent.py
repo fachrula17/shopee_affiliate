@@ -2,6 +2,8 @@
 import json
 import re
 import html
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from urllib.parse import quote_plus
 from xml.etree import ElementTree
@@ -52,7 +54,7 @@ DEFAULT_PLATFORM_FORMATS = {
     "facebook": "image",
 }
 
-TREND_TIMEOUT = 12.0
+TREND_TIMEOUT = 6.0
 MAX_TREND_ITEMS = 8
 
 USER_AGENT = (
@@ -404,14 +406,11 @@ def collect_trend_data(
     """
     Mengumpulkan sinyal tren Indonesia dan global.
 
-    Sumber gratis:
-    - Google Trends RSS.
-    - Google News RSS.
-
-    Tidak mengklaim data X atau Threads jika tidak
-    benar-benar memiliki akses ke sumber tersebut.
+    Request Google Trends dan Google News dijalankan
+    secara paralel agar waktu tunggu tidak menumpuk.
     """
 
+    started = time.perf_counter()
     keywords = _collect_product_keywords(
         product_data,
         research_data,
@@ -429,44 +428,54 @@ def collect_trend_data(
     try:
         with httpx.Client(
             timeout=TREND_TIMEOUT,
-            headers={
-                "User-Agent": USER_AGENT,
-            },
+            headers={"User-Agent": USER_AGENT},
             follow_redirects=True,
         ) as client:
-
-            indonesia_trends.extend(
-                _fetch_google_trends(
-                    client,
-                    "ID",
-                    "Indonesia",
-                )
-            )
-
-            global_trends.extend(
-                _fetch_google_trends(
-                    client,
-                    "US",
-                    "Global proxy - United States",
-                )
-            )
+            jobs = [
+                ("indonesia", "Google Trends ID",
+                 lambda: _fetch_google_trends(client, "ID", "Indonesia")),
+                ("global", "Google Trends US",
+                 lambda: _fetch_google_trends(
+                     client, "US", "Global proxy - United States"
+                 )),
+            ]
 
             for keyword in keywords[:3]:
-                indonesia_trends.extend(
-                    _fetch_google_news(
-                        client,
-                        keyword,
-                        "Indonesia",
-                    )
-                )
+                jobs.append((
+                    "indonesia",
+                    f"Google News ID: {keyword}",
+                    lambda keyword=keyword: _fetch_google_news(
+                        client, keyword, "Indonesia"
+                    ),
+                ))
+                jobs.append((
+                    "global",
+                    f"Google News Global: {keyword}",
+                    lambda keyword=keyword: _fetch_google_news(
+                        client, keyword, "Global"
+                    ),
+                ))
 
-                global_trends.extend(
-                    _fetch_google_news(
-                        client,
-                        keyword,
-                        "Global",
-                    )
-                )
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(jobs) or 1)
+            ) as executor:
+                future_map = {
+                    executor.submit(job): (market, label)
+                    for market, label, job in jobs
+                }
+
+                for future in as_completed(future_map):
+                    market, label = future_map[future]
+                    try:
+                        result = future.result()
+                        if market == "indonesia":
+                            indonesia_trends.extend(result or [])
+                        else:
+                            global_trends.extend(result or [])
+                    except Exception as exc:
+                        errors.append(
+                            f"{label}: {str(exc)[:160]}"
+                        )
 
     except Exception as exc:
         errors.append(
@@ -492,16 +501,18 @@ def collect_trend_data(
 
         return output[:30]
 
-    indonesia_trends = deduplicate(
-        indonesia_trends
-    )
+    indonesia_trends = deduplicate(indonesia_trends)
+    global_trends = deduplicate(global_trends)
 
-    global_trends = deduplicate(
-        global_trends
-    )
-
-    has_data = bool(
-        indonesia_trends or global_trends
+    has_data = bool(indonesia_trends or global_trends)
+    elapsed = time.perf_counter() - started
+    print(
+        "Trend collection selesai: "
+        f"keywords={len(keywords[:3])}, "
+        f"indonesia={len(indonesia_trends)}, "
+        f"global={len(global_trends)}, "
+        f"errors={len(errors)}, "
+        f"seconds={elapsed:.2f}"
     )
 
     return {
@@ -511,41 +522,66 @@ def collect_trend_data(
         "indonesia": indonesia_trends,
         "global": global_trends,
         "source_status": {
-            "google_trends_indonesia": bool(
-                any(
-                    item.get("source_type") == "Google Trends"
-                    for item in indonesia_trends
-                )
+            "google_trends_indonesia": any(
+                item.get("source_type") == "Google Trends"
+                for item in indonesia_trends
             ),
-            "google_trends_global_proxy": bool(
-                any(
-                    item.get("source_type") == "Google Trends"
-                    for item in global_trends
-                )
+            "google_trends_global_proxy": any(
+                item.get("source_type") == "Google Trends"
+                for item in global_trends
             ),
-            "google_news_indonesia": bool(
-                any(
-                    item.get("source_type") == "Google News"
-                    for item in indonesia_trends
-                )
+            "google_news_indonesia": any(
+                item.get("source_type") == "Google News"
+                for item in indonesia_trends
             ),
-            "google_news_global": bool(
-                any(
-                    item.get("source_type") == "Google News"
-                    for item in global_trends
-                )
+            "google_news_global": any(
+                item.get("source_type") == "Google News"
+                for item in global_trends
             ),
             "x_twitter": "not_connected",
             "threads": "not_connected",
         },
         "limitations": (
-            "Google Trends US digunakan sebagai sinyal "
-            "pasar internasional, bukan representasi seluruh "
-            "negara. Google News menunjukkan artikel yang "
-            "terindeks, bukan jumlah likes atau komentar "
-            "media sosial. Data X dan Threads belum diambil."
+            "Google Trends US digunakan sebagai sinyal pasar "
+            "internasional, bukan representasi seluruh negara. "
+            "Google News menunjukkan artikel yang terindeks, "
+            "bukan jumlah likes atau komentar media sosial. "
+            "Data X dan Threads belum diambil."
         ),
         "errors": errors,
+    }
+
+
+def _compact_trend_evidence(collected_trends: dict) -> dict:
+    """
+    Membatasi data tren yang dikirim ke Gemini.
+    Data lengkap tetap disimpan di trend_sources.
+    """
+
+    def compact(items):
+        output = []
+        for item in (items or [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            output.append({
+                "title": str(item.get("title") or "")[:180],
+                "description": str(item.get("description") or "")[:180],
+                "source": str(item.get("source") or "")[:70],
+                "source_type": str(item.get("source_type") or "")[:40],
+                "published_at": str(item.get("published_at") or "")[:80],
+                "keyword": str(item.get("keyword") or "")[:80],
+            })
+        return output
+
+    return {
+        "collected_at": collected_trends.get("collected_at"),
+        "keywords": (collected_trends.get("keywords") or [])[:3],
+        "data_available": bool(collected_trends.get("data_available")),
+        "source_status": collected_trends.get("source_status") or {},
+        "indonesia": compact(collected_trends.get("indonesia")),
+        "global": compact(collected_trends.get("global")),
+        "limitations": collected_trends.get("limitations", ""),
+        "errors": (collected_trends.get("errors") or [])[:5],
     }
 
 
@@ -802,8 +838,9 @@ def run_content_analyze_agent(
         )
 
         trend_evidence = json.dumps(
-            collected_trends,
+            _compact_trend_evidence(collected_trends),
             ensure_ascii=False,
+            separators=(",", ":"),
             default=str,
         )
 
@@ -1194,9 +1231,16 @@ Output hanya JSON valid tanpa Markdown.
         # GENERATE ANALYSIS
         # -------------------------------------------------
 
+        generation_started = time.perf_counter()
         content_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction,
+            max_output_tokens=8192,
+        )
+        print(
+            "Content Analyze Gemini selesai: "
+            f"seconds={time.perf_counter() - generation_started:.2f}, "
+            f"prompt_chars={len(prompt)}"
         )
 
         if not isinstance(content_data, dict):

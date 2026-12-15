@@ -1,6 +1,7 @@
 
 import json
 import re
+import time
 from uuid import UUID
 
 from app.agents.task_helpers import (
@@ -475,6 +476,18 @@ def run_copywriter_agent(
         # 6. Prompt Copywriter
         # -------------------------------------------------
 
+        # Hanya kirim bagian Content Analyze yang dibutuhkan
+        # Copywriter. Platform strategy dikirim satu kali.
+        copywriter_analysis = {
+            "overall_recommendation": analyze_data.get(
+                "overall_recommendation", {}
+            ),
+            "copywriter_instructions": analyze_data.get(
+                "copywriter_instructions", {}
+            ),
+            "platform_strategy": platform_strategy,
+        }
+
         prompt = f"""
 Kamu adalah Copywriter Agent profesional
 untuk konten Shopee Affiliate berbahasa Indonesia.
@@ -483,10 +496,7 @@ HASIL RESEARCH:
 {json.dumps(research_data, ensure_ascii=False, default=str)}
 
 HASIL CONTENT ANALYZE:
-{json.dumps(analyze_data, ensure_ascii=False, default=str)}
-
-STRATEGI MASING-MASING PLATFORM:
-{json.dumps(platform_strategy, ensure_ascii=False, default=str)}
+{json.dumps(copywriter_analysis, ensure_ascii=False, separators=(",", ":"), default=str)}
 
 LINK AFFILIATE RESMI:
 {affiliate_url}
@@ -718,9 +728,16 @@ Komentar kelima wajib berisi CTA dan link affiliate.
 Output hanya JSON valid tanpa markdown.
 """
 
+        generation_started = time.perf_counter()
         content_data = generate_json(
             prompt=prompt,
             system_instruction=system_instruction,
+            max_output_tokens=8192,
+        )
+        print(
+            "Copywriter Gemini selesai: "
+            f"seconds={time.perf_counter() - generation_started:.2f}, "
+            f"prompt_chars={len(prompt)}"
         )
 
         if not isinstance(content_data, dict):

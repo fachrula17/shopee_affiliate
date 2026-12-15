@@ -758,6 +758,7 @@ def generate_text(
     response_mime_type: str | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
+    max_output_tokens: int | None = None,
 ) -> str:
     """
     Gemini Text Generation dengan retry dan model fallback.
@@ -802,6 +803,11 @@ def generate_text(
             response_mime_type
         )
 
+    if max_output_tokens is not None:
+        config_kwargs["max_output_tokens"] = int(
+            max_output_tokens
+        )
+
     config = (
         types.GenerateContentConfig(
             **config_kwargs
@@ -829,17 +835,32 @@ def generate_text(
     client = _get_gemini_client(api_key)
 
     errors = []
-    max_attempts = 2
+    max_attempts = max(
+        1,
+        int(os.getenv("GEMINI_MAX_ATTEMPTS_PER_MODEL", "2")),
+    )
+    retry_base_delay = max(
+        0.1,
+        float(os.getenv("GEMINI_RETRY_BASE_DELAY", "0.5")),
+    )
+    fallback_delay = max(
+        0.0,
+        float(os.getenv("GEMINI_FALLBACK_DELAY", "0.2")),
+    )
+
+    request_started = time.perf_counter()
 
     for model_index, model in enumerate(models):
 
         for attempt in range(max_attempts):
 
             try:
+                attempt_started = time.perf_counter()
                 print(
                     "Gemini Text Generation: "
                     f"model={model}, "
-                    f"attempt={attempt + 1}/{max_attempts}"
+                    f"attempt={attempt + 1}/{max_attempts}, "
+                    f"prompt_chars={len(prompt)}"
                 )
 
                 response = client.models.generate_content(
@@ -858,6 +879,15 @@ def generate_text(
                     raise RuntimeError(
                         f"Model {model} tidak menghasilkan teks."
                     )
+
+                elapsed = time.perf_counter() - attempt_started
+                total_elapsed = time.perf_counter() - request_started
+                print(
+                    "Gemini berhasil: "
+                    f"model={model}, "
+                    f"attempt_seconds={elapsed:.2f}, "
+                    f"total_seconds={total_elapsed:.2f}"
+                )
 
                 if model != primary_model:
                     print(
@@ -893,8 +923,8 @@ def generate_text(
                 if attempt < max_attempts - 1:
 
                     delay = (
-                        2 ** (attempt + 1)
-                    ) + random.uniform(0.2, 1.0)
+                        retry_base_delay * (2 ** attempt)
+                    ) + random.uniform(0.1, 0.4)
 
                     print(
                         "Gemini retry menunggu "
@@ -913,9 +943,10 @@ def generate_text(
                 f"Beralih ke model alternatif: {next_model}"
             )
 
-            time.sleep(
-                random.uniform(1.0, 2.0)
-            )
+            if fallback_delay:
+                time.sleep(
+                    fallback_delay + random.uniform(0.0, 0.15)
+                )
 
     error_summary = "\n".join(errors)
 
@@ -936,6 +967,7 @@ def generate_json(
     system_instruction: str | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/jpeg",
+    max_output_tokens: int | None = None,
 ) -> dict | list:
 
     raw = generate_text(
@@ -944,6 +976,7 @@ def generate_json(
         response_mime_type="application/json",
         image_bytes=image_bytes,
         image_mime_type=image_mime_type,
+        max_output_tokens=max_output_tokens,
     )
 
     cleaned = _strip_markdown_fences(raw)
