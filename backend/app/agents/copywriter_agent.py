@@ -29,6 +29,14 @@ ALLOWED_FORMATS = {
     "video_design",
 }
 
+ALLOWED_AUDIENCES = {
+    "wanita_dewasa",
+    "anak_perempuan",
+    "anak_laki_laki",
+    "pria_dewasa",
+    "unisex",
+}
+
 
 def _to_dict(value) -> dict:
     if isinstance(value, dict):
@@ -45,12 +53,94 @@ def _to_dict(value) -> dict:
     return {}
 
 
+def _normalize_target_audience(value) -> str:
+    """
+    Memastikan target_audience menggunakan salah satu
+    kategori yang diperbolehkan.
+    """
+
+    audience = str(value or "").strip().lower()
+
+    aliases = {
+        "wanita": "wanita_dewasa",
+        "perempuan": "wanita_dewasa",
+        "wanita dewasa": "wanita_dewasa",
+        "adult_women": "wanita_dewasa",
+        "adult_female": "wanita_dewasa",
+
+        "anak perempuan": "anak_perempuan",
+        "perempuan anak": "anak_perempuan",
+        "girl": "anak_perempuan",
+        "girls": "anak_perempuan",
+
+        "anak laki-laki": "anak_laki_laki",
+        "laki-laki anak": "anak_laki_laki",
+        "boy": "anak_laki_laki",
+        "boys": "anak_laki_laki",
+
+        "pria": "pria_dewasa",
+        "laki-laki": "pria_dewasa",
+        "pria dewasa": "pria_dewasa",
+        "adult_men": "pria_dewasa",
+        "adult_male": "pria_dewasa",
+
+        "umum": "unisex",
+        "semua gender": "unisex",
+        "all gender": "unisex",
+        "general": "unisex",
+    }
+
+    audience = aliases.get(audience, audience)
+
+    if audience not in ALLOWED_AUDIENCES:
+        return "unisex"
+
+    return audience
+
+
+def _get_persona_instruction(target_audience: str) -> str:
+    """
+    Mengembalikan instruksi POV berdasarkan target produk.
+    """
+
+    audience = _normalize_target_audience(target_audience)
+
+    instructions = {
+        "wanita_dewasa": (
+            'Gunakan "istriku". '
+            "Narator adalah seorang suami."
+        ),
+        "anak_perempuan": (
+            'Gunakan "anakku". '
+            "Narator adalah seorang ayah."
+        ),
+        "anak_laki_laki": (
+            'Gunakan "anakku". '
+            "Narator adalah seorang ayah."
+        ),
+        "pria_dewasa": (
+            'Gunakan "aku". '
+            "Narator pria adalah pengguna produk."
+        ),
+        "unisex": (
+            'Gunakan "aku". '
+            "Narator pria menceritakan produk umum."
+        ),
+    }
+
+    return instructions[audience]
+
+
 def _normalize_hashtags(
     value,
     fallback: list[str] | None = None,
     limit: int = 4,
 ) -> list[str]:
-    candidates = value if isinstance(value, list) else (fallback or [])
+    candidates = (
+        value
+        if isinstance(value, list)
+        else (fallback or [])
+    )
 
     tags = []
     seen = set()
@@ -110,16 +200,19 @@ def _ensure_affiliate_link(
                 last_comment = comments[-1]
 
                 if isinstance(last_comment, dict):
-                    text = str(last_comment.get("text") or "")
+                    text = str(
+                        last_comment.get("text") or ""
+                    )
 
                     if affiliate_url not in text:
                         last_comment["text"] = (
                             f"{text.strip()}\n\n"
-                            f"Kalau ingin melihat detailnya, "
+                            "Kalau ingin melihat detailnya, "
                             f"bisa cek di sini: {affiliate_url}"
                         )
 
                     block["comments"] = comments
+
                 else:
                     raise RuntimeError(
                         "Format komentar Threads tidak valid."
@@ -136,7 +229,7 @@ def _ensure_affiliate_link(
             if affiliate_url not in f"{caption}\n{cta}":
                 block["cta"] = (
                     f"{cta.strip()}\n\n"
-                    f"Detail produk bisa dilihat di sini: "
+                    "Detail produk bisa dilihat di sini: "
                     f"{affiliate_url}"
                 ).strip()
 
@@ -146,7 +239,7 @@ def _ensure_affiliate_link(
 def _normalize_threads(content_data: dict) -> dict:
     """
     Memvalidasi format storytelling Threads.
-    Satu status utama dan lima komentar.
+    Satu status utama dan tepat lima komentar.
     """
 
     threads = content_data.get("threads")
@@ -174,7 +267,9 @@ def _normalize_threads(content_data: dict) -> dict:
 
     for index, comment in enumerate(comments[:5]):
         if isinstance(comment, dict):
-            text = str(comment.get("text") or "").strip()
+            text = str(
+                comment.get("text") or ""
+            ).strip()
         else:
             text = str(comment or "").strip()
 
@@ -200,7 +295,10 @@ def _normalize_threads(content_data: dict) -> dict:
     )
 
     if not tags:
-        topic = str(threads.get("topic") or "Lifestyle")
+        topic = str(
+            threads.get("topic") or "Lifestyle"
+        )
+
         topic_tag = re.sub(
             r"[^\w]",
             "",
@@ -211,7 +309,6 @@ def _normalize_threads(content_data: dict) -> dict:
         if topic_tag:
             tags = [f"#{topic_tag}"]
 
-    # Hashtag ditempatkan di akhir komentar kelima.
     if tags:
         final_comment = normalized_comments[-1]["text"]
 
@@ -232,6 +329,7 @@ def _normalize_threads(content_data: dict) -> dict:
     threads["main_post"] = main_post
     threads["comments"] = normalized_comments
     threads["hashtags"] = tags
+
     threads["topic"] = str(
         threads.get("topic") or "Lifestyle"
     ).strip()[:40]
@@ -249,8 +347,7 @@ def _validate_platform_content(
     Memastikan hasil Copywriter sesuai strategi Content Analyze.
 
     Copywriter hanya menyiapkan bahan awal video.
-    Video Agent bertanggung jawab membuat video_brief
-    lengkap sebelum proses generate video.
+    Video Agent membuat video_brief final.
     """
 
     for platform in SUPPORTED_PLATFORMS:
@@ -272,6 +369,7 @@ def _validate_platform_content(
             )
 
         block["content_format"] = selected_format
+
         block["content_angle"] = strategy.get(
             "content_angle", ""
         )
@@ -296,10 +394,8 @@ def _validate_platform_content(
                 )
 
         if block["video_required"]:
-            # Brief final dibuat oleh Video Agent.
             block["video_brief"] = None
 
-            # Bahan awal untuk Video Agent.
             block["video_script"] = str(
                 block.get("video_script")
                 or block.get("script")
@@ -326,7 +422,10 @@ def _validate_platform_content(
                 or ""
             ).strip()
 
-            if not block["video_script"] and not block["video_hook"]:
+            if (
+                not block["video_script"]
+                and not block["video_hook"]
+            ):
                 raise RuntimeError(
                     f"Bahan awal video {platform} kosong. "
                     "Copywriter harus menghasilkan hook "
@@ -347,13 +446,14 @@ def run_copywriter_agent(
     Copywriter Agent:
     1. Mengambil hasil Research Agent.
     2. Mengambil strategi Content Analyze Agent.
-    3. Membuat konten sesuai strategi setiap platform.
-    4. Membuat Threads storytelling berantai.
-    5. Memastikan link affiliate tersedia.
-    6. Menyimpan hasil ke agent_tasks.
-    7. Mendukung revisi Quality Agent.
+    3. Menentukan target audiens dan POV pria.
+    4. Membuat konten sesuai strategi setiap platform.
+    5. Membuat Threads storytelling berantai.
+    6. Memastikan link affiliate tersedia.
+    7. Menyimpan hasil ke agent_tasks.
+    8. Mendukung revisi Quality Agent.
 
-    Video brief final dibuat oleh Video Agent, bukan Copywriter.
+    Video brief final dibuat oleh Video Agent.
     """
 
     client = db()
@@ -362,9 +462,9 @@ def run_copywriter_agent(
     product_id = None
 
     try:
-        # -------------------------------------------------
+        # ---------------------------------------------
         # 1. Ambil hasil Research
-        # -------------------------------------------------
+        # ---------------------------------------------
 
         research_response = (
             client.table("agent_tasks")
@@ -385,9 +485,9 @@ def run_copywriter_agent(
             research_response.data[0].get("output_data")
         )
 
-        # -------------------------------------------------
+        # ---------------------------------------------
         # 2. Ambil hasil Content Analyze
-        # -------------------------------------------------
+        # ---------------------------------------------
 
         analyze_response = (
             client.table("agent_tasks")
@@ -417,9 +517,9 @@ def run_copywriter_agent(
                 "Strategi platform dari Content Analyze tidak valid."
             )
 
-        # -------------------------------------------------
+        # ---------------------------------------------
         # 3. Ambil task Copywriter
-        # -------------------------------------------------
+        # ---------------------------------------------
 
         copywriter_response = (
             client.table("agent_tasks")
@@ -445,9 +545,9 @@ def run_copywriter_agent(
             "copywriter",
         )
 
-        # -------------------------------------------------
+        # ---------------------------------------------
         # 4. Ambil produk dan affiliate URL
-        # -------------------------------------------------
+        # ---------------------------------------------
 
         run_response = (
             client.table("agent_runs")
@@ -478,7 +578,10 @@ def run_copywriter_agent(
 
             if product_response.data:
                 product = product_response.data[0]
-                affiliate_url = product.get("affiliate_url")
+
+                affiliate_url = product.get(
+                    "affiliate_url"
+                )
 
                 if (
                     product.get("status") == "done"
@@ -495,9 +598,9 @@ def run_copywriter_agent(
                 "Affiliate URL produk tidak tersedia."
             )
 
-        # -------------------------------------------------
+        # ---------------------------------------------
         # 5. Siapkan instruksi revisi
-        # -------------------------------------------------
+        # ---------------------------------------------
 
         revision_text = (
             json.dumps(
@@ -508,9 +611,9 @@ def run_copywriter_agent(
             else "Tidak ada revisi. Buat konten awal."
         )
 
-        # -------------------------------------------------
-        # 6. Prompt Copywriter
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # 6. Siapkan data analisis
+        # ---------------------------------------------
 
         copywriter_analysis = {
             "overall_recommendation": analyze_data.get(
@@ -524,6 +627,10 @@ def run_copywriter_agent(
             ),
             "platform_strategy": platform_strategy,
         }
+
+        # ---------------------------------------------
+        # 7. Prompt Copywriter
+        # ---------------------------------------------
 
         prompt = f"""
 Kamu adalah Copywriter Agent profesional
@@ -565,20 +672,97 @@ ATURAN UMUM
 8. Hindari bahasa promosi agresif.
 9. Setiap platform harus memiliki gaya dan pendekatan sendiri.
 
-PERSONA:
-- Narator pria.
-- Produk wanita dewasa boleh menggunakan konteks "istriku"
-  jika sesuai dan tidak mengarang pengalaman.
-- Produk anak perempuan boleh menggunakan konteks "anakku"
-  jika sesuai.
-- Produk pria atau unisex boleh menggunakan "aku" atau "saya".
-- Jangan menciptakan testimoni palsu.
+==================================================
+PERSONA DAN POV NARATOR — WAJIB
+==================================================
+
+NARATOR SELALU PRIA.
+
+Sebelum menulis konten, identifikasi target pengguna produk
+berdasarkan nama produk, kategori, fungsi, dan hasil Research Agent.
+
+Pilih SATU target_audience berikut:
+
+- wanita_dewasa
+- anak_perempuan
+- anak_laki_laki
+- pria_dewasa
+- unisex
+
+ATURAN POV:
+
+1. WANITA DEWASA:
+   - Wajib menggunakan kata "istriku".
+   - Narator adalah seorang suami.
+   - Gunakan konteks cerita seorang suami.
+   - Jangan menggunakan "anakku" untuk produk wanita dewasa.
+   - Jangan menggunakan POV perempuan.
+
+2. ANAK PEREMPUAN:
+   - Wajib menggunakan kata "anakku".
+   - Narator adalah seorang ayah.
+   - Jangan menggunakan "istriku" sebagai pengguna produk.
+
+3. ANAK LAKI-LAKI:
+   - Wajib menggunakan kata "anakku".
+   - Narator adalah seorang ayah.
+   - Jangan menggunakan "istriku" sebagai pengguna produk.
+
+4. PRIA DEWASA:
+   - Wajib menggunakan kata "aku".
+   - Narator pria adalah pengguna produk.
+   - Jangan menggunakan "saya".
+
+5. UNISEX:
+   - Wajib menggunakan kata "aku".
+   - Gunakan konteks produk umum yang dapat dipakai pria
+     maupun wanita.
+   - Jangan memaksakan cerita tentang istri atau anak.
+
+KLASIFIKASI TARGET:
+
+- Produk khusus wanita dewasa:
+  target_audience = "wanita_dewasa"
+
+- Produk khusus anak perempuan:
+  target_audience = "anak_perempuan"
+
+- Produk khusus anak laki-laki:
+  target_audience = "anak_laki_laki"
+
+- Produk khusus pria dewasa:
+  target_audience = "pria_dewasa"
+
+- Produk yang dapat digunakan semua gender:
+  target_audience = "unisex"
+
+Jangan menentukan gender hanya berdasarkan warna produk.
+Perhatikan fungsi, kategori, ukuran, dan target pengguna.
+
+Jika target pengguna tidak dapat dipastikan dari informasi
+produk, pilih "unisex".
+
+KONSISTENSI:
+
+- Gunakan POV yang sama di semua platform.
+- Jangan berganti-ganti antara "istriku", "anakku", dan "aku".
+- Jangan menggunakan "saya".
+- Jangan menggunakan POV perempuan.
+- Jangan membuat testimoni atau pengalaman pribadi palsu.
+- Jangan mengklaim pernah membeli atau memakai produk
+  jika tidak ada bukti pengalaman nyata.
+- Jika tidak ada pengalaman nyata, gunakan pengamatan,
+  kebutuhan sehari-hari, atau situasi yang relatable.
+
+Nilai target_audience wajib menggunakan salah satu
+dari lima kategori yang ditentukan di atas.
 
 ==================================================
 PEMBAGIAN TUGAS VIDEO AGENT
 ==================================================
 
 Copywriter hanya bertanggung jawab membuat bahan awal:
+
 - Hook awal.
 - Ide atau konsep cerita video.
 - Narasi awal.
@@ -589,6 +773,7 @@ Jangan membuat video_brief final.
 Jangan menganggap video_brief sudah tersedia.
 
 Video Agent bertanggung jawab:
+
 - Membuat video_brief lengkap.
 - Menentukan adegan dan urutannya.
 - Menentukan durasi setiap adegan.
@@ -605,64 +790,84 @@ KHUSUS THREADS — TREND-LED STORYTELLING
 ==================================================
 
 TUJUAN:
+
 Buat percakapan yang terasa seperti pengguna Threads sungguhan,
-bukan iklan yang disamarkan. Topik yang sedang ramai harus menjadi
-fondasi cerita dari Main Post sampai komentar kelima.
+bukan iklan yang disamarkan.
+
+Topik yang sedang ramai harus menjadi fondasi cerita
+dari Main Post sampai komentar kelima jika data tren tersedia.
 
 PEMILIHAN TOPIK:
-- Prioritaskan topik Indonesia yang aktual dari trend_analysis.indonesia_trends,
-  trend_analysis.trending_topics, dan trend_analysis.news_trends bila tersedia.
-- Pilih topik yang relevan secara wajar dengan kehidupan/audience produk.
+
+- Prioritaskan topik Indonesia yang aktual dari
+  trend_analysis.indonesia_trends,
+  trend_analysis.trending_topics, dan
+  trend_analysis.news_trends bila tersedia.
+- Pilih topik yang relevan secara wajar dengan kehidupan
+  dan audience produk.
 - Jangan memaksakan produk ke tren yang tidak relevan.
-- Jangan menyebut sesuatu viral/trending jika bukti tren tidak tersedia.
-- Jika data tren kosong atau tidak meyakinkan, gunakan topik keseharian
-  yang relatable dan jangan mengklaimnya sedang viral.
+- Jangan menyebut sesuatu viral atau trending jika bukti tren
+  tidak tersedia.
+- Jika data tren kosong atau tidak meyakinkan, gunakan topik
+  keseharian yang relatable.
 - Jangan mengarang peristiwa, kutipan, angka, atau opini publik.
 
 MAIN POST:
-- Mulai dari pengalaman/situasi sehari-hari, pengamatan, cerita singkat,
+
+- Mulai dari situasi sehari-hari, pengamatan, cerita singkat,
   dilema ringan, atau pertanyaan yang memancing pendapat.
-- Fokus pada topik tren atau percakapan, BUKAN produk.
-- DILARANG menyebut nama produk, harga, diskon, link, atau ajakan membeli.
-- Jangan membuat pengalaman pribadi palsu. Gunakan framing pengamatan,
-  pertanyaan, atau situasi hipotetis bila tidak ada pengalaman nyata.
-- Tutup dengan pertanyaan terbuka agar audience terdorong berkomentar.
+- Fokus pada topik percakapan, bukan produk.
+- Dilarang menyebut nama produk, harga, diskon, link,
+  atau ajakan membeli.
+- Jangan membuat pengalaman pribadi palsu.
+- Gunakan framing pengamatan, pertanyaan, atau situasi
+  hipotetis bila tidak ada pengalaman nyata.
+- Tutup dengan pertanyaan terbuka.
 
 KOMENTAR 1:
-- Sambung langsung dari Main Post, tambah detail atau sudut pandang.
+
+- Sambung langsung dari Main Post.
+- Tambahkan detail atau sudut pandang.
 - Jangan memperkenalkan produk atau harga.
 
 KOMENTAR 2:
-- Kembangkan percakapan, berikan dilema/pendapat alternatif,
-  atau pertanyaan lanjutan yang mengundang balasan.
+
+- Kembangkan percakapan.
+- Berikan dilema, pendapat alternatif, atau pertanyaan lanjutan.
 - Jangan memperkenalkan produk atau harga.
 
 KOMENTAR 3:
-- Buat jembatan yang masuk akal dari topik cerita menuju kebutuhan
-  atau konteks yang relevan dengan kategori produk.
+
+- Buat jembatan yang masuk akal dari topik cerita menuju
+  kebutuhan atau konteks yang relevan dengan kategori produk.
 - Baru boleh memperkenalkan produk secara natural jika relevan.
 - Jangan menyebut harga.
 
 KOMENTAR 4:
-- Lanjutkan konteks komentar 3 dan jelaskan detail/kegunaan produk
-  hanya berdasarkan fakta Research Agent.
-- Jangan mengarang pengalaman penggunaan, hasil, atau spesifikasi.
+
+- Lanjutkan konteks komentar 3.
+- Jelaskan detail atau kegunaan produk hanya berdasarkan
+  fakta Research Agent.
+- Jangan mengarang pengalaman penggunaan, hasil,
+  atau spesifikasi.
 - Tetap terdengar seperti percakapan, bukan katalog.
 
 KOMENTAR 5:
+
 - Tutup rangkaian cerita secara natural.
-- Ajak audience berbagi pendapat/pengalaman atau menjawab pertanyaan.
+- Ajak audience berbagi pendapat atau pengalaman.
 - Sisipkan link affiliate persis seperti yang diberikan.
 - Link wajib berada di komentar 5, bukan Main Post.
 
 KETERHUBUNGAN:
-- Komentar 1–5 wajib merupakan satu rangkaian yang saling menyambung.
-- Jangan mengulang hook, ide, atau kalimat dari bagian sebelumnya.
-- Hindari transisi mendadak dari topik viral ke promosi.
+
+- Komentar 1–5 wajib merupakan satu rangkaian.
+- Jangan mengulang hook atau kalimat sebelumnya.
+- Hindari transisi mendadak dari tren ke promosi.
 - Jangan menjadikan setiap komentar sebagai iklan tersendiri.
-- Main Post dan komentar 1–2 harus tetap bernilai walau pembaca belum
-  mengetahui produk yang akan dibahas.
-- Buat percakapan yang mengundang balasan, bukan sekadar meminta like.
+- Main Post dan komentar 1–2 harus tetap bernilai
+  walaupun pembaca belum mengetahui produknya.
+- Buat percakapan yang mengundang balasan.
 - Tepat satu Main Post dan tepat lima komentar berurutan.
 
 ==================================================
@@ -827,21 +1032,47 @@ Jangan menghilangkan salah satu platform.
 Kamu adalah copywriter sosial media Indonesia
 yang berpengalaman dalam storytelling dan soft-selling.
 
+NARATOR SELALU PRIA.
+
+ATURAN POV WAJIB:
+
+- Produk wanita dewasa: gunakan "istriku".
+- Produk anak perempuan: gunakan "anakku".
+- Produk anak laki-laki: gunakan "anakku".
+- Produk pria dewasa: gunakan "aku".
+- Produk unisex: gunakan "aku".
+
+Jangan menggunakan "saya".
+Jangan menggunakan POV perempuan.
+
+Tentukan target_audience berdasarkan hasil Research Agent.
+Jangan salah mengklasifikasikan target pengguna produk.
+
+Gunakan POV yang konsisten di seluruh platform.
+Jangan mengarang pengalaman pribadi atau testimoni.
+
 Content Analyze adalah sumber keputusan strategi.
 Ikuti format setiap platform secara konsisten.
 
-Jangan mengarang fakta, testimoni, tren, atau pengalaman pribadi.
+Jangan mengarang fakta, spesifikasi, manfaat,
+tren, atau pengalaman pribadi.
+
 Link affiliate wajib dipertahankan secara persis.
 
 Untuk Threads, hasil harus berupa satu status utama
-dan lima komentar berantai.
+dan tepat lima komentar berantai.
 Komentar kelima wajib berisi CTA dan link affiliate.
 
 Untuk konten video, buat bahan awal saja.
-Video Agent akan menyusun video_brief final sebelum generate video.
+Video Agent akan menyusun video_brief final
+sebelum proses generate video.
 
 Output hanya JSON valid tanpa markdown.
 """
+
+        # ---------------------------------------------
+        # 8. Generate konten
+        # ---------------------------------------------
 
         generation_started = time.perf_counter()
 
@@ -863,11 +1094,32 @@ Output hanya JSON valid tanpa markdown.
                 "Output Copywriter harus berupa objek JSON."
             )
 
-        # -------------------------------------------------
-        # 7. Normalisasi dan validasi hasil
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # 9. Validasi target audiens
+        # ---------------------------------------------
 
-        content_data = _normalize_threads(content_data)
+        target_audience = _normalize_target_audience(
+            content_data.get("target_audience")
+        )
+
+        content_data["target_audience"] = target_audience
+
+        persona_instruction = _get_persona_instruction(
+            target_audience
+        )
+
+        print(
+            "[copywriter] Target audience: "
+            f"{target_audience} | POV: {persona_instruction}"
+        )
+
+        # ---------------------------------------------
+        # 10. Normalisasi dan validasi hasil
+        # ---------------------------------------------
+
+        content_data = _normalize_threads(
+            content_data
+        )
 
         content_data = _validate_platform_content(
             content_data,
@@ -879,9 +1131,9 @@ Output hanya JSON valid tanpa markdown.
             affiliate_url,
         )
 
-        # -------------------------------------------------
-        # 8. Simpan hasil
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # 11. Simpan hasil
+        # ---------------------------------------------
 
         mark_task_done(
             client,
