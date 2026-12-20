@@ -9,6 +9,7 @@ from app.integrations.telegram_service import (
     send_product_approval_message_sync,
     send_telegram_message,
 )
+from app.integrations.facebook_publisher import publish_approved_facebook_jobs
 from app.integrations.threads_publisher import publish_approved_threads_jobs
 from app.services.affiliate_catalog_service import select_catalog_batch
 from app.services.database import db
@@ -228,6 +229,10 @@ async def daily_automation_loop() -> None:
                     publish_approved_threads_jobs,
                     10,
                 )
+                fb_pub_result = await asyncio.to_thread(
+                    publish_approved_facebook_jobs,
+                    10,
+                )
                 chat_id = os.getenv("TELEGRAM_CHAT_ID")
                 if chat_id and result.get("selected_count", 0) > 0:
                     await send_telegram_message(
@@ -243,6 +248,14 @@ async def daily_automation_loop() -> None:
                         message=(
                             f"🚀 <b>Publish Slot {active_slot} WIB</b>\n"
                             f"{pub_result['published_count']} konten Threads yang sudah di-approve berhasil dipublikasikan."
+                        ),
+                    )
+                if chat_id and fb_pub_result.get("published_count", 0) > 0:
+                    await send_telegram_message(
+                        chat_id=chat_id,
+                        message=(
+                            f"🚀 <b>Publish Facebook Slot {active_slot} WIB</b>\n"
+                            f"{fb_pub_result['published_count']} konten Facebook yang sudah di-approve berhasil dipublikasikan."
                         ),
                     )
 

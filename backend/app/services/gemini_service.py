@@ -281,7 +281,11 @@ def _prepare_cloudflare_reference(image_bytes: bytes) -> bytes:
         raise RuntimeError(f"Gagal menyiapkan foto referensi untuk Cloudflare: {exc}") from exc
 
 
-def _build_cloudflare_prompt(original_prompt: str = "") -> str:
+def _build_cloudflare_prompt(
+    original_prompt: str = "",
+    has_product_ref: bool = True,
+    has_model_ref: bool = False,
+) -> str:
     def extract_section(source: str, heading: str) -> str:
         pattern = (
             rf"^{re.escape(heading)}:\s*\n(.*?)"
@@ -292,8 +296,10 @@ def _build_cloudflare_prompt(original_prompt: str = "") -> str:
 
     section_names = {
         "Product": "PRODUCT",
+        "Platform style": "PLATFORM CONCEPT",
         "Creative concept": "CREATIVE CONCEPT",
         "Art direction": "ART DIRECTION",
+        "Model direction": "HUMAN MODEL DIRECTION",
         "Composition": "OBJECT COMPOSITION",
         "Environment": "BACKGROUND",
         "Lighting": "LIGHTING",
@@ -306,26 +312,39 @@ def _build_cloudflare_prompt(original_prompt: str = "") -> str:
         for label, heading in section_names.items()
         if extract_section(original_prompt, heading)
     )
-    return f"""
-Create one high-quality, realistic commercial product photograph.
 
-PRODUCT IDENTITY:
-Use the attached reference image as the primary source for the physical identity
-of the product. Preserve its recognizable shape, proportions, colors, materials,
-surface texture, construction, and visible details. Do not replace the product
-or invent product features or accessories.
+    if has_product_ref and has_model_ref:
+        identity_rules = """
+DUAL REFERENCE IDENTITY:
+- First reference image (input_image_0): the EXACT product to showcase. Preserve its recognizable shape, proportions, colors, material, and details.
+- Second reference image (input_image_1): the EXACT human model person from the model folder. Keep their facial features, skin tone, hair/hijab, and natural likeness consistent, posing naturally holding, wearing, or using the product in the scene.
+- Do not swap the model's face or replace the product with an unrelated item.
+""".strip()
+    elif has_model_ref:
+        identity_rules = """
+MODEL REFERENCE IDENTITY:
+- Reference image (input_image_0): the EXACT human model person. Keep their natural facial features, skin tone, and hair/hijab consistent while interacting naturally with the described product.
+""".strip()
+    else:
+        identity_rules = """
+PRODUCT IDENTITY (NO HUMAN MODEL):
+- Use the attached reference image as the primary source for the physical identity of the product. Preserve its recognizable shape, proportions, colors, materials, surface texture, construction, and visible details.
+- Do NOT include any human person, face, or human model in the scene unless explicitly instructed otherwise.
+""".strip()
+
+    return f"""
+Create one high-quality, realistic commercial lifestyle or editorial photograph.
+
+{identity_rules}
 
 CREATIVE ART DIRECTION:
 {creative_direction}
 
 PHOTOGRAPHY QUALITY:
-Create a visually rich, professionally art-directed commercial photograph.
-Use realistic environmental details, natural depth, balanced composition,
-believable shadows, professional lighting, and realistic reflections.
-The product must remain clearly recognizable and be the main subject.
-Create a new photographic environment based on the creative direction.
-The result must look like a real commercial product campaign photograph,
-not a graphic design template. Fill the entire canvas.
+- Create an authentic, professionally art-directed social media campaign photograph.
+- Use realistic environmental details, natural depth, balanced composition, believable shadows, and natural lighting.
+- Keep zero embedded text, zero letters, zero watermarks, and zero promotional stickers or price tags.
+- Fill the entire canvas edge-to-edge without borders, cards, or frames.
 """.strip()
 
 
@@ -333,6 +352,7 @@ def generate_cloudflare_image(
     prompt: str,
     aspect_ratio: str = "1:1",
     reference_image_bytes: bytes | None = None,
+    model_image_bytes: bytes | None = None,
 ) -> bytes | None:
     if not is_cloudflare_image_fallback_enabled():
         print("Cloudflare Image Fallback tidak aktif.")
@@ -351,20 +371,31 @@ def generate_cloudflare_image(
         f"{account_id}/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
     )
     width, height = _cloudflare_dimensions(aspect_ratio)
-    cloudflare_prompt = _build_cloudflare_prompt(prompt)
+    cloudflare_prompt = _build_cloudflare_prompt(
+        prompt,
+        has_product_ref=bool(reference_image_bytes),
+        has_model_ref=bool(model_image_bytes),
+    )
 
     try:
         data = {"prompt": cloudflare_prompt, "width": str(width),
                 "height": str(height), "guidance": "4"}
-        files = None
+        files = {}
+        ref_idx = 0
         if reference_image_bytes:
             reference_bytes = _prepare_cloudflare_reference(reference_image_bytes)
-            files = {"input_image_0": ("product_reference.jpg", reference_bytes, "image/jpeg")}
+            files[f"input_image_{ref_idx}"] = ("product_reference.jpg", reference_bytes, "image/jpeg")
+            ref_idx += 1
+        if model_image_bytes:
+            prepared_model = _prepare_cloudflare_reference(model_image_bytes)
+            files[f"input_image_{ref_idx}"] = ("model_reference.jpg", prepared_model, "image/jpeg")
+            ref_idx += 1
+        files = files or None
 
         print(
             "Cloudflare Image Generation dimulai: "
             f"model={CLOUDFLARE_IMAGE_MODEL}, ratio={aspect_ratio}, "
-            f"reference={bool(reference_image_bytes)}"
+            f"product_ref={bool(reference_image_bytes)}, model_ref={bool(model_image_bytes)}"
         )
         response = httpx.post(
             endpoint,
@@ -610,10 +641,13 @@ def generate_image(
     aspect_ratio: str = "1:1",
     reference_image_bytes: bytes | None = None,
     reference_image_mime_type: str = "image/jpeg",
+    model_image_bytes: bytes | None = None,
+    model_image_mime_type: str = "image/jpeg",
 ) -> bytes | None:
     """
     Gemini Image sebagai generator utama.
     Cloudflare FLUX menjadi fallback jika Gemini gagal.
+    Mendukung foto referensi produk dan opsional foto model orang.
     """
 
     global _IMAGE_GEN_QUOTA_DISABLED_UNTIL
@@ -643,6 +677,21 @@ def generate_image(
             )
             return None
 
+    if model_image_bytes:
+        try:
+            model_image_mime_type = (
+                _normalize_image_mime_type(
+                    model_image_bytes,
+                    model_image_mime_type,
+                )
+            )
+        except Exception as exc:
+            print(
+                "Foto referensi model tidak valid, lanjut tanpa model: "
+                f"{exc}"
+            )
+            model_image_bytes = None
+
     def cloudflare_fallback(reason: str):
         print(
             "[image] Mengaktifkan Cloudflare fallback. "
@@ -654,6 +703,7 @@ def generate_image(
                 prompt=prompt,
                 aspect_ratio=safe_ratio,
                 reference_image_bytes=reference_image_bytes,
+                model_image_bytes=model_image_bytes,
             )
 
             if _is_valid_image_bytes(result):
@@ -722,21 +772,29 @@ def generate_image(
             **config_kwargs
         )
 
-        contents = prompt
-
+        parts_list = []
         if reference_image_bytes:
-            contents = [
+            parts_list.append(
                 types.Part.from_bytes(
                     data=reference_image_bytes,
                     mime_type=reference_image_mime_type,
-                ),
-                prompt,
-            ]
+                )
+            )
+        if model_image_bytes:
+            parts_list.append(
+                types.Part.from_bytes(
+                    data=model_image_bytes,
+                    mime_type=model_image_mime_type,
+                )
+            )
+
+        contents = [*parts_list, prompt] if parts_list else prompt
 
         print(
             "[image] Memulai Gemini Image Generation: "
             f"model={model}, ratio={safe_ratio}, "
-            f"reference={bool(reference_image_bytes)}"
+            f"product_ref={bool(reference_image_bytes)}, "
+            f"model_ref={bool(model_image_bytes)}"
         )
 
         response = client.models.generate_content(

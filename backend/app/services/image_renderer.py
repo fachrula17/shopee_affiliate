@@ -37,16 +37,22 @@ PILLOW_VISUAL_SOURCE = "pillow_generated"
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/arial.ttf",
 ]
 
 FONT_BOLD_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
 ]
 
 FONT_SERIF_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+    "C:/Windows/Fonts/georgia.ttf",
+    "C:/Windows/Fonts/times.ttf",
 ]
 
 
@@ -207,10 +213,61 @@ def _text_contrast_overlay(
     canvas.alpha_composite(overlay)
 
 
+def _draw_pill_label(
+    canvas: Image.Image,
+    center_x: int | None,
+    left_x: int,
+    y: int,
+    text: str,
+    font,
+    fill_rgba=(255, 255, 255, 215),
+    text_rgb=(28, 28, 32),
+    outline_rgba=(255, 255, 255, 240),
+) -> int:
+    clean = " ".join(str(text or "").split()).strip()[:32]
+    if not clean:
+        return y
+    draw = ImageDraw.Draw(canvas)
+    bbox = draw.textbbox((0, 0), clean, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad_x = max(24, int(canvas.width * 0.028))
+    pad_y = max(12, int(canvas.width * 0.014))
+    bw = tw + pad_x * 2
+    bh = th + pad_y * 2
+    x0 = (center_x - bw // 2) if center_x is not None else left_x
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rounded_rectangle(
+        (x0, y, x0 + bw, y + bh),
+        radius=bh // 2,
+        fill=fill_rgba,
+        outline=outline_rgba,
+        width=2,
+    )
+    canvas.alpha_composite(overlay)
+    draw = ImageDraw.Draw(canvas)
+    draw.text(
+        (x0 + bw // 2, y + bh // 2),
+        clean,
+        font=font,
+        fill=(*text_rgb, 255),
+        anchor="mm",
+    )
+    return y + bh
+
+
 def _draw_editorial_copy(
     canvas: Image.Image,
     design_data: dict,
 ):
+    if design_data.get("suppress_text_overlay"):
+        return
+
+    badge_text = " ".join(
+        str(design_data.get("badge_text") or "").split()
+    ).strip()
+
     headline = " ".join(
         str(design_data.get("headline") or "").split()
     ).strip()
@@ -221,10 +278,15 @@ def _draw_editorial_copy(
         ).split()
     ).strip()
 
-    if not headline and not supporting:
+    cta_text = " ".join(
+        str(design_data.get("cta") or "").split()
+    ).strip()
+
+    if not headline and not supporting and not badge_text and not cta_text:
         return
 
     width, height = canvas.size
+    is_story = height > width * 1.25
     draw = ImageDraw.Draw(canvas)
 
     style_name = str(
@@ -247,18 +309,30 @@ def _draw_editorial_copy(
     top = int(
         height * (
             0.075
-            if height <= width * 1.25
+            if not is_story
             else 0.085
         )
     )
 
-    max_width = int(width * 0.82)
+    if badge_text and not is_story:
+        badge_font = _font(max(18, int(width * 0.024)), "regular")
+        top = _draw_pill_label(
+            canvas,
+            center_x=None,
+            left_x=margin,
+            y=top,
+            text=badge_text,
+            font=badge_font,
+        ) + int(height * 0.022)
+        draw = ImageDraw.Draw(canvas)
+
+    max_width = int(width * (0.84 if is_story else 0.78))
 
     headline_size = int(
         width * (
-            0.060
-            if height <= width * 1.25
-            else 0.067
+            0.056
+            if not is_story
+            else 0.065
         )
     )
 
@@ -275,18 +349,29 @@ def _draw_editorial_copy(
         )
 
         for line in lines[:3]:
-            draw.text(
-                (margin, top),
-                line,
-                font=font,
-                fill=(*text_color, 255),
-                stroke_width=1,
-                stroke_fill=(0, 0, 0, 45),
-            )
+            if is_story:
+                draw.text(
+                    (width // 2, top),
+                    line,
+                    font=font,
+                    fill=(*text_color, 255),
+                    stroke_width=1,
+                    stroke_fill=(0, 0, 0, 45),
+                    anchor="ma",
+                )
+            else:
+                draw.text(
+                    (margin, top),
+                    line,
+                    font=font,
+                    fill=(*text_color, 255),
+                    stroke_width=1,
+                    stroke_fill=(0, 0, 0, 45),
+                )
 
             top += int(headline_size * 1.17)
 
-    if supporting:
+    if supporting and not is_story:
         top += int(height * 0.012)
 
         font = _font(
@@ -299,7 +384,7 @@ def _draw_editorial_copy(
             supporting,
             font,
             max_width,
-        )[:3]:
+        )[:2]:
             draw.text(
                 (margin, top),
                 line,
@@ -310,6 +395,19 @@ def _draw_editorial_copy(
             )
 
             top += int(support_size * 1.45)
+
+    if cta_text and is_story:
+        cta_font = _font(max(20, int(width * 0.027)), "bold")
+        _draw_pill_label(
+            canvas,
+            center_x=width // 2,
+            left_x=margin,
+            y=int(height * 0.855),
+            text=cta_text,
+            font=cta_font,
+            fill_rgba=(250, 246, 240, 220),
+            text_rgb=(32, 30, 28),
+        )
 
 
 def _render_ai_visual(
@@ -326,8 +424,9 @@ def _render_ai_visual(
         centering=(0.5, 0.5),
     ).convert("RGBA")
 
-    _text_contrast_overlay(canvas)
-    _draw_editorial_copy(canvas, design_data)
+    if not design_data.get("suppress_text_overlay"):
+        _text_contrast_overlay(canvas)
+        _draw_editorial_copy(canvas, design_data)
 
     return canvas.convert("RGB")
 
@@ -335,6 +434,7 @@ def _render_ai_visual(
 def render_pillow_fallback(
     product_reference_bytes: bytes,
     design_data: dict,
+    model_reference_bytes: bytes | None = None,
 ) -> Image.Image:
     if not product_reference_bytes:
         raise ValueError(
@@ -345,6 +445,45 @@ def render_pillow_fallback(
 
     target_size = get_canvas_size(design_data)
     width, height = target_size
+
+    if model_reference_bytes:
+        try:
+            model_img = _open_image(model_reference_bytes)
+            backdrop = ImageOps.fit(
+                model_img,
+                target_size,
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.25),
+            ).convert("RGBA")
+            tint = Image.new("RGBA", target_size, (15, 18, 22, 42))
+            backdrop.alpha_composite(tint)
+
+            max_product = (
+                int(width * 0.48),
+                int(height * (0.40 if height > width else 0.48)),
+            )
+            hero = ImageOps.contain(
+                product,
+                max_product,
+                method=Image.Resampling.LANCZOS,
+            )
+            px = width - hero.width - int(width * 0.065)
+            py = height - hero.height - int(height * (0.15 if height > width else 0.08))
+
+            shadow = Image.new("RGBA", hero.size, (0, 0, 0, 0))
+            shadow.putalpha(
+                hero.getchannel("A").point(lambda value: int(value * 0.42))
+            )
+            shadow = shadow.filter(ImageFilter.GaussianBlur(18))
+            backdrop.alpha_composite(shadow, (px + 4, py + 12))
+            backdrop.alpha_composite(hero, (px, py))
+
+            if not design_data.get("suppress_text_overlay"):
+                _text_contrast_overlay(backdrop)
+                _draw_editorial_copy(backdrop, design_data)
+            return backdrop.convert("RGB")
+        except Exception as exc:
+            print(f"[renderer] Model fallback gagal dimuat, lanjut produk saja: {exc}")
 
     backdrop = ImageOps.fit(
         product,
@@ -425,8 +564,9 @@ def render_pillow_fallback(
         (x, y),
     )
 
-    _text_contrast_overlay(backdrop)
-    _draw_editorial_copy(backdrop, design_data)
+    if not design_data.get("suppress_text_overlay"):
+        _text_contrast_overlay(backdrop)
+        _draw_editorial_copy(backdrop, design_data)
 
     return backdrop.convert("RGB")
 
@@ -436,6 +576,7 @@ def render_design(
     design_data: dict,
     ai_product_visual_bytes: bytes | None = None,
     product_reference_bytes: bytes | None = None,
+    model_reference_bytes: bytes | None = None,
 ) -> str:
 
     if not isinstance(design_data, dict):
@@ -497,6 +638,7 @@ def render_design(
         final_image = render_pillow_fallback(
             product_reference_bytes,
             design_data,
+            model_reference_bytes=model_reference_bytes,
         )
 
         visual_source = PILLOW_VISUAL_SOURCE

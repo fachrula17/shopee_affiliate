@@ -2,7 +2,11 @@
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
+from xml.etree import ElementTree
+
+import httpx
 
 from app.agents.task_helpers import (
     mark_task_done,
@@ -11,6 +15,54 @@ from app.agents.task_helpers import (
 )
 from app.services.database import db
 from app.services.gemini_service import generate_json
+
+WIB_TZ = timezone(timedelta(hours=7))
+MAX_THREADS_COMMENT_LENGTH = 500
+_INDONESIAN_DAYS = (
+    "Senin",
+    "Selasa",
+    "Rabu",
+    "Kamis",
+    "Jumat",
+    "Sabtu",
+    "Minggu",
+)
+
+STORY_ANGLES = {
+    "viral_moment_relatable": (
+        "Buka dari topik/kejadian yang sedang ramai dibahas netizen atau suasana hari ini, "
+        "lalu sambungkan ke situasi nyata sehari-hari yang natural mengarah ke produk."
+    ),
+    "micro_dilemma_debate": (
+        "Buka dengan dilema ringan dua kubu kebiasaan sehari-hari (mis. kubu praktis vs kubu estetik, "
+        "beli sekali awet vs sering ganti) agar pembaca terpancing ikut berpendapat."
+    ),
+    "quiet_realization": (
+        "Pengamatan kecil tentang rutinitas pasangan/keluarga/diri sendiri yang diam-diam relate ke banyak orang "
+        "(dilarang mengulang frasa klise seperti 'Ternyata hal kecil' atau 'Aku baru sadar')."
+    ),
+    "daily_friction_hack": (
+        "Angkat kerepotan kecil harian (cuaca, macet, kerja mobile, rumah berantakan, bepergian) "
+        "yang sering dialami orang saat ini sebelum mengalir ke konteks barang yang relevan."
+    ),
+    "unexpected_curiosity": (
+        "Buka dengan fakta unik atau detail kecil yang sering luput diperhatikan orang pada barang harian, "
+        "memancing rasa penasaran tanpa langsung menyebut produk."
+    ),
+    "value_over_hype": (
+        "Obrolan jujur soal bedanya barang yang benar-benar kepake tiap hari dibanding barang yang cuma "
+        "lucu sesaat lalu nganggur di lemari."
+    ),
+}
+
+COMMON_CLICHE_OPENINGS = [
+    "Ternyata hal kecil",
+    "Aku baru sadar",
+    "Kemarin aku sempat",
+    "Akhirnya nemu",
+    "Kalau ada yang lagi cari",
+    "Siapa di sini yang sering",
+]
 
 
 SUPPORTED_PLATFORMS = [
@@ -175,6 +227,229 @@ def _normalize_hashtags(
     return tags
 
 
+def _clamp_threads_comment(
+    text: str,
+    affiliate_url: str | None = None,
+    max_len: int = MAX_THREADS_COMMENT_LENGTH,
+) -> str:
+    """Menjaga setiap komentar Threads <= 500 karakter tanpa memotong link affiliate."""
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+
+    if affiliate_url and affiliate_url in cleaned:
+        idx = cleaned.find(affiliate_url)
+        before = cleaned[:idx].rstrip()
+        after = cleaned[idx + len(affiliate_url):].strip()
+        tail = f"{affiliate_url}\n{after}".strip() if after else affiliate_url
+        if len(tail) >= max_len - 10:
+            # Sisakan ruang minimal bagi URL resmi tanpa terpotong
+            tags_only = " ".join(re.findall(r"#\w+", after))
+            tail = f"{affiliate_url}\n\n{tags_only}".strip() if tags_only else affiliate_url
+            if len(tail) > max_len:
+                return affiliate_url[:max_len]
+        budget_before = max_len - len(tail) - 2
+        if budget_before > 20:
+            trimmed_before = before[: max(0, budget_before - 3)].rstrip()
+            return f"{trimmed_before}...\n\n{tail}".strip()
+        return tail[:max_len]
+
+    return cleaned[: max_len - 3].rstrip() + "..."
+
+
+def _first_sentence_snippet(text: str, max_len: int = 90) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+|\n", cleaned, maxsplit=1)
+    snippet = parts[0].strip()
+    return snippet[:max_len]
+
+
+def _extract_recent_copywriter_history(
+    client,
+    current_run_id: UUID,
+    limit: int = 6,
+) -> dict:
+    """
+    Mengambil riwayat copywriting terakhir untuk mencegah pengulangan pembuka,
+    pola kalimat, sudut cerita, atau pertanyaan penutup pada postingan berikutnya.
+    """
+    try:
+        resp = (
+            client.table("agent_tasks")
+            .select("run_id, output_data, created_at")
+            .eq("agent_name", "copywriter")
+            .eq("status", "done")
+            .order("created_at", desc=True)
+            .limit(limit + 3)
+            .execute()
+        )
+        rows = resp.data or []
+    except Exception:
+        return {
+            "recent_posts": [],
+            "recently_used_angles": [],
+            "available_angles": list(STORY_ANGLES.keys()),
+            "forbidden_openings": list(COMMON_CLICHE_OPENINGS),
+        }
+
+    recent_posts = []
+    recently_used_angles: list[str] = []
+    forbidden_openings: list[str] = list(COMMON_CLICHE_OPENINGS)
+    seen_openings = {item.casefold() for item in forbidden_openings}
+
+    for row in rows:
+        if str(row.get("run_id") or "") == str(current_run_id):
+            continue
+        out = _to_dict(row.get("output_data"))
+        if not out:
+            continue
+
+        threads = out.get("threads") if isinstance(out.get("threads"), dict) else {}
+        angle = str(out.get("story_angle") or "").strip()
+        if angle and angle not in recently_used_angles:
+            recently_used_angles.append(angle)
+
+        main_post = str(threads.get("main_post") or threads.get("caption") or "").strip()
+        comments = threads.get("comments") if isinstance(threads.get("comments"), list) else []
+        comment_openings = []
+        for idx, c in enumerate(comments[:5], start=1):
+            ctext = c.get("text") if isinstance(c, dict) else str(c or "")
+            snip = _first_sentence_snippet(ctext, 75)
+            if snip:
+                comment_openings.append(f"C{idx}: {snip}")
+                if snip.casefold() not in seen_openings:
+                    seen_openings.add(snip.casefold())
+                    forbidden_openings.append(snip)
+
+        main_snip = _first_sentence_snippet(main_post, 95)
+        if main_snip and main_snip.casefold() not in seen_openings:
+            seen_openings.add(main_snip.casefold())
+            forbidden_openings.append(main_snip)
+
+        ig_block = out.get("instagram") if isinstance(out.get("instagram"), dict) else {}
+        fb_block = out.get("facebook") if isinstance(out.get("facebook"), dict) else {}
+
+        recent_posts.append({
+            "story_angle": angle or None,
+            "campaign_theme": str(out.get("campaign_theme") or "")[:90],
+            "topic": str(threads.get("topic") or "")[:50],
+            "viral_hook_used": str(out.get("viral_hook_used") or "")[:100],
+            "threads_main_opening": main_snip,
+            "threads_comment_openings": comment_openings,
+            "ig_opening": _first_sentence_snippet(ig_block.get("caption") or "", 70),
+            "fb_opening": _first_sentence_snippet(fb_block.get("caption") or "", 70),
+        })
+        if len(recent_posts) >= limit:
+            break
+
+    available_angles = [
+        k for k in STORY_ANGLES if k not in recently_used_angles[:4]
+    ] or list(STORY_ANGLES.keys())
+
+    return {
+        "recent_posts": recent_posts,
+        "recently_used_angles": recently_used_angles,
+        "available_angles": available_angles,
+        "forbidden_openings": forbidden_openings[:24],
+    }
+
+
+def _fetch_live_google_trends_id_fallback() -> list[str]:
+    """Fallback ringan jika trend_analysis dari Content Analyze belum memuat headline tren."""
+    try:
+        with httpx.Client(timeout=3.5, follow_redirects=True) as http_client:
+            resp = http_client.get(
+                "https://trends.google.com/trending/rss?geo=ID",
+                headers={"User-Agent": "Mozilla/5.0 (compatible; ShopeeAffiliateBot/1.0)"},
+            )
+            if resp.status_code != 200:
+                return []
+            root = ElementTree.fromstring(resp.text)
+            titles = []
+            for item in root.findall(".//item")[:6]:
+                title = str(item.findtext("title") or "").strip()
+                if title:
+                    titles.append(title[:120])
+            return titles
+    except Exception:
+        return []
+
+
+def _extract_viral_context(analyze_data: dict) -> dict:
+    """Menyusun ringkasan kejadian/topik yang sedang ramai agar Copywriter mudah membuat jembatan cerita."""
+    now_wib = datetime.now(WIB_TZ)
+    day_name = _INDONESIAN_DAYS[now_wib.weekday()]
+    hour = now_wib.hour
+    time_mood = (
+        "pagi menjelang aktivitas" if 5 <= hour < 11
+        else "siang jam istirahat" if 11 <= hour < 15
+        else "sore menjelang pulang" if 15 <= hour < 18
+        else "malam waktu santai scroll medsos"
+    )
+
+    trend = _to_dict(analyze_data.get("trend_analysis"))
+    sources = _to_dict(trend.get("trend_sources"))
+
+    indonesia_signals: list[str] = []
+    seen: set[str] = set()
+
+    def _add_signal(val: object) -> None:
+        if isinstance(val, dict):
+            text = str(val.get("title") or val.get("topic") or val.get("name") or "").strip()
+        else:
+            text = str(val or "").strip()
+        if not text:
+            return
+        key = text.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        indonesia_signals.append(text[:150])
+
+    for bucket in (
+        trend.get("trending_topics"),
+        trend.get("indonesia_trends"),
+        sources.get("indonesia"),
+    ):
+        if isinstance(bucket, list):
+            for entry in bucket[:8]:
+                _add_signal(entry)
+
+    if not indonesia_signals:
+        for fallback_title in _fetch_live_google_trends_id_fallback():
+            _add_signal(fallback_title)
+
+    global_signals: list[str] = []
+    for bucket in (trend.get("global_trends"), sources.get("global")):
+        if isinstance(bucket, list):
+            for entry in bucket[:5]:
+                text = (
+                    str(entry.get("title") or "").strip()
+                    if isinstance(entry, dict)
+                    else str(entry or "").strip()
+                )
+                if text:
+                    global_signals.append(text[:140])
+
+    viral_patterns = [
+        str(p).strip()[:120]
+        for p in (trend.get("viral_content_patterns") or [])[:5]
+        if str(p).strip()
+    ]
+
+    return {
+        "current_wib_date": now_wib.strftime("%Y-%m-%d"),
+        "current_day": day_name,
+        "time_slot_mood": time_mood,
+        "is_weekend": now_wib.weekday() >= 5,
+        "live_indonesia_trends": indonesia_signals[:10],
+        "global_trend_signals": global_signals[:5],
+        "viral_content_patterns": viral_patterns,
+    }
+
+
 def _ensure_affiliate_link(
     content_data: dict,
     affiliate_url: str | None,
@@ -205,12 +480,16 @@ def _ensure_affiliate_link(
                     )
 
                     if affiliate_url not in text:
-                        last_comment["text"] = (
+                        text = (
                             f"{text.strip()}\n\n"
-                            "Kalau ingin melihat detailnya, "
-                            f"bisa cek di sini: {affiliate_url}"
+                            "Kalau lagi cari juga, bisa cek di sini: "
+                            f"{affiliate_url}"
                         )
 
+                    last_comment["text"] = _clamp_threads_comment(
+                        text,
+                        affiliate_url=affiliate_url,
+                    )
                     block["comments"] = comments
 
                 else:
@@ -236,7 +515,10 @@ def _ensure_affiliate_link(
     return content_data
 
 
-def _normalize_threads(content_data: dict) -> dict:
+def _normalize_threads(
+    content_data: dict,
+    affiliate_url: str | None = None,
+) -> dict:
     """
     Memvalidasi format storytelling Threads.
     Satu status utama dan tepat lima komentar.
@@ -320,11 +602,15 @@ def _normalize_threads(content_data: dict) -> dict:
                 flags=re.IGNORECASE,
             )
 
-        normalized_comments[-1]["text"] = (
-            final_comment.strip()
-            + "\n\n"
-            + " ".join(tags)
-        ).strip()
+        normalized_comments[-1]["text"] = _clamp_threads_comment(
+            (final_comment.strip() + "\n\n" + " ".join(tags)).strip(),
+            affiliate_url=affiliate_url,
+        )
+
+    for idx in range(len(normalized_comments) - 1):
+        normalized_comments[idx]["text"] = _clamp_threads_comment(
+            normalized_comments[idx]["text"]
+        )
 
     threads["main_post"] = main_post
     threads["comments"] = normalized_comments
@@ -628,6 +914,17 @@ def run_copywriter_agent(
             "platform_strategy": platform_strategy,
         }
 
+        recent_history = _extract_recent_copywriter_history(
+            client,
+            current_run_id=run_id,
+            limit=6,
+        )
+        viral_context = _extract_viral_context(analyze_data)
+        angle_guide = {
+            key: STORY_ANGLES[key]
+            for key in recent_history["available_angles"]
+        }
+
         # ---------------------------------------------
         # 7. Prompt Copywriter
         # ---------------------------------------------
@@ -641,6 +938,15 @@ HASIL RESEARCH:
 
 HASIL CONTENT ANALYZE:
 {json.dumps(copywriter_analysis, ensure_ascii=False, separators=(",", ":"), default=str)}
+
+KONTEKS WAKTU & TREN VIRAL SAAT INI:
+{json.dumps(viral_context, ensure_ascii=False, default=str)}
+
+RIWAYAT POSTINGAN TERAKHIR (DILARANG KERAS MENGULANG KATA, PEMBUKA, SUDUT CERITA, ATAU POLA KALIMAT INI):
+{json.dumps(recent_history, ensure_ascii=False, default=str)}
+
+PILIHAN SUDUT CERITA SEGAR YANG BELUM DIPAKAI TERAKHIR (pilih SALAH SATU untuk field "story_angle"):
+{json.dumps(angle_guide, ensure_ascii=False, default=str)}
 
 LINK AFFILIATE RESMI:
 {affiliate_url}
@@ -786,89 +1092,72 @@ Generate video hanya boleh dilakukan setelah
 video_brief berhasil dibuat dan lolos validasi.
 
 ==================================================
-KHUSUS THREADS — TREND-LED STORYTELLING
+ANTI-REPETISI & KREATIVITAS — WAJIB
+==================================================
+
+- Cek RIWAYAT POSTINGAN TERAKHIR dan daftar "forbidden_openings" di atas.
+- DILARANG mengulang kalimat pembuka, metafora, transisi, atau pertanyaan penutup yang mirip dengan postingan sebelumnya.
+- Jangan memakai pembuka template seperti "Ternyata hal kecil...", "Aku baru sadar...", "Kemarin aku sempat...", "Akhirnya nemu...", atau "Kalau ada yang lagi cari..." secara berulang; racik kalimat segar yang terdengar organik dan manusiawi.
+- Pilih "story_angle" yang BERBEDA dari postingan terakhir ("recently_used_angles").
+- Setiap kalimat harus mengalir secara alami seperti curhat/obrolan santai seseorang di linimasa, BUKAN template copywriting kaku.
+
+==================================================
+KHUSUS THREADS — STORYTELLING RELATABLE + JEMBATAN VIRAL
 ==================================================
 
 TUJUAN:
 
-Buat percakapan yang terasa seperti pengguna Threads sungguhan,
-bukan iklan yang disamarkan.
+Buat utas 1 Main Post + 5 Komentar berantai yang ritme dan keakrabannya
+seperti curhatan Threads sungguhan (storytelling relatable yang lembut,
+mengalir dari obrolan kehidupan sehari-hari atau kejadian yang sedang viral
+hingga berbagi rekomendasi di akhir — tanpa pernah terasa seperti iklan).
 
-Topik yang sedang ramai harus menjadi fondasi cerita
-dari Main Post sampai komentar kelima jika data tren tersedia.
+PEMILIHAN TOPIK & KAITAN VIRAL SAAT INI:
 
-PEMILIHAN TOPIK:
+- Cek "live_indonesia_trends", "global_trend_signals", dan suasana hari/waktu
+  pada KONTEKS WAKTU & TREN VIRAL SAAT INI.
+- PRIORITASKAN membuka atau mengaitkan Main Post dengan kejadian, obrolan netizen,
+  berita hangat, atau fenomena harian yang sedang ramai saat ini jika relevan
+  secara wajar dengan kehidupan audiens produk.
+- Tuliskan ringkasan kaitannya pada field "viral_hook_used" (atau tulis
+  "evergreen_daily_moment" bila topik tren hari itu memang tidak relevan dipaksakan).
+- DILARANG mengarang kejadian viral, angka, kutipan tokoh, atau fakta produk yang tidak tersedia.
 
-- Prioritaskan topik Indonesia yang aktual dari
-  trend_analysis.indonesia_trends,
-  trend_analysis.trending_topics, dan
-  trend_analysis.news_trends bila tersedia.
-- Pilih topik yang relevan secara wajar dengan kehidupan
-  dan audience produk.
-- Jangan memaksakan produk ke tren yang tidak relevan.
-- Jangan menyebut sesuatu viral atau trending jika bukti tren
-  tidak tersedia.
-- Jika data tren kosong atau tidak meyakinkan, gunakan topik
-  keseharian yang relatable.
-- Jangan mengarang peristiwa, kutipan, angka, atau opini publik.
+ALUR 6 LANGKAH YANG MENGALIR (1 MAIN POST + 5 KOMENTAR):
 
-MAIN POST:
+1. MAIN POST (Hook Relatable / Momen Viral + Pertanyaan Terbuka, maks ~320 karakter):
+   - Buka dengan observasi hangat, dilema ringan, atau obrolan yang nyambung dengan situasi/tren saat ini.
+   - Tulis dalam 2-3 paragraf sangat singkat agar nyaman dibaca di feed.
+   - DILARANG menyebut nama produk, merek, harga, diskon, link, atau ajakan membeli.
+   - Tutup dengan pertanyaan terbuka dua kubu/opini (mis. pilihan A vs pilihan B, atau pengalaman pembaca) untuk memancing balasan.
 
-- Mulai dari situasi sehari-hari, pengamatan, cerita singkat,
-  dilema ringan, atau pertanyaan yang memancing pendapat.
-- Fokus pada topik percakapan, bukan produk.
-- Dilarang menyebut nama produk, harga, diskon, link,
-  atau ajakan membeli.
-- Jangan membuat pengalaman pribadi palsu.
-- Gunakan framing pengamatan, pertanyaan, atau situasi
-  hipotetis bila tidak ada pengalaman nyata.
-- Tutup dengan pertanyaan terbuka.
+2. KOMENTAR 1 (Insight / Sambungan Emosi, maks ~320 karakter):
+   - Sambung langsung dari pikiran Main Post (seperti orang yang menimpali utasnya sendiri dengan refleksi ringan atau realita harian).
+   - Belum menyebut produk, kategori spesifik produk, atau harga.
 
-KOMENTAR 1:
+3. KOMENTAR 2 (Konteks Aktivitas Nyata / Jembatan Halus, maks ~320 karakter):
+   - Kerucutkan cerita ke momen atau aktivitas spesifik sehari-hari (mis. dibawa kerja, perjalanan, cuaca, urusan rumah/keluarga) supaya kebutuhannya terasa wajar.
+   - Masih murni obrolan; belum jualan dan belum ada link.
 
-- Sambung langsung dari Main Post.
-- Tambahkan detail atau sudut pandang.
-- Jangan memperkenalkan produk atau harga.
+4. KOMENTAR 3 (Masuk Konteks Kategori Barang sesuai POV Wajib, maks ~340 karakter):
+   - Buat transisi mulus ke topik barang sesuai POV ("istriku" / "anakku" / "aku"), misal bercerita soal momen mencari-cari atau menimbang banyaknya pilihan model/ukuran/varian di luar sana.
+   - Jangan mengarang cerita sudah membeli/memakai jika tidak ada bukti pengalaman nyata; gunakan framing mengamati/mencari opsi.
+   - Jangan menyebut harga.
 
-KOMENTAR 2:
+5. KOMENTAR 4 (Kurasi Detail Fakta Menarik, maks ~360 karakter):
+   - Lanjutkan konteks Komentar 3 dengan menyebutkan alasan model/opsi tertentu terasa pas (ambil hanya dari fakta terverifikasi Research Agent seperti bahan, fitur, fungsi, desain).
+   - Tetap pakai bahasa lisan yang santai, BUKAN daftar spesifikasi katalog.
 
-- Kembangkan percakapan.
-- Berikan dilema, pendapat alternatif, atau pertanyaan lanjutan.
-- Jangan memperkenalkan produk atau harga.
+6. KOMENTAR 5 (Soft Share Link + Pertanyaan Preferensi + Hashtag, maks ~440 karakter TOTAL):
+   - Tutup dengan nada berbagi santai tanpa memaksa (variasikan kalimatnya setiap postingan, jangan selalu memakai kalimat yang sama).
+   - Sisipkan LINK AFFILIATE RESMI secara persis di bagian tengah/akhir.
+   - Akhiri dengan pertanyaan preferensi ringan dua pilihan (mis. desain minimalis vs warna mencolok, versi ringkas vs kapasitas besar) + 1-3 hashtag singkat agar total komentar ke-5 tidak melebihi batas 500 karakter Threads.
 
-KOMENTAR 3:
+KETERHUBUNGAN WAJIB:
 
-- Buat jembatan yang masuk akal dari topik cerita menuju
-  kebutuhan atau konteks yang relevan dengan kategori produk.
-- Baru boleh memperkenalkan produk secara natural jika relevan.
-- Jangan menyebut harga.
-
-KOMENTAR 4:
-
-- Lanjutkan konteks komentar 3.
-- Jelaskan detail atau kegunaan produk hanya berdasarkan
-  fakta Research Agent.
-- Jangan mengarang pengalaman penggunaan, hasil,
-  atau spesifikasi.
-- Tetap terdengar seperti percakapan, bukan katalog.
-
-KOMENTAR 5:
-
-- Tutup rangkaian cerita secara natural.
-- Ajak audience berbagi pendapat atau pengalaman.
-- Sisipkan link affiliate persis seperti yang diberikan.
-- Link wajib berada di komentar 5, bukan Main Post.
-
-KETERHUBUNGAN:
-
-- Komentar 1–5 wajib merupakan satu rangkaian.
-- Jangan mengulang hook atau kalimat sebelumnya.
-- Hindari transisi mendadak dari tren ke promosi.
-- Jangan menjadikan setiap komentar sebagai iklan tersendiri.
-- Main Post dan komentar 1–2 harus tetap bernilai
-  walaupun pembaca belum mengetahui produknya.
-- Buat percakapan yang mengundang balasan.
-- Tepat satu Main Post dan tepat lima komentar berurutan.
+- Main Post + Komentar 1 sampai 5 harus terasa seperti SATU NAPAS cerita yang bersambung rapi.
+- Jangan mengulang hook, ide, atau kosakata pembuka yang sudah dipakai di komentar sebelumnya atau di postingan masa lalu.
+- Tepat 1 Main Post dan tepat 5 Komentar berurutan (sequence 1..5).
 
 ==================================================
 INSTAGRAM FEED
@@ -947,6 +1236,8 @@ Struktur wajib:
 {{
   "target_audience": "",
   "campaign_theme": "",
+  "story_angle": "",
+  "viral_hook_used": "",
   "threads": {{
     "content_format": "text",
     "topic": "",
@@ -1060,8 +1351,14 @@ tren, atau pengalaman pribadi.
 Link affiliate wajib dipertahankan secara persis.
 
 Untuk Threads, hasil harus berupa satu status utama
-dan tepat lima komentar berantai.
-Komentar kelima wajib berisi CTA dan link affiliate.
+dan tepat lima komentar berantai yang mengalir seperti obrolan nyata:
+Main Post (hook hangat/viral + pertanyaan terbuka) -> C1 (refleksi) -> C2 (konteks aktivitas) ->
+C3 (jembatan ke kategori barang sesuai POV) -> C4 (detail fakta menarik) ->
+C5 (soft share santai + link affiliate + pertanyaan preferensi + hashtag, total <= 460 karakter).
+
+Wajib kreatif, variatif, dan anti-repetisi: jangan pernah mengulang kalimat pembuka,
+pola transisi, sudut cerita, atau pertanyaan penutup dari riwayat postingan sebelumnya.
+Kaitkan dengan topik/kejadian yang sedang ramai saat ini bila relevan secara wajar.
 
 Untuk konten video, buat bahan awal saja.
 Video Agent akan menyusun video_brief final
@@ -1113,12 +1410,21 @@ Output hanya JSON valid tanpa markdown.
             f"{target_audience} | POV: {persona_instruction}"
         )
 
+        content_data["story_angle"] = str(
+            content_data.get("story_angle")
+            or recent_history["available_angles"][0]
+        ).strip()
+        content_data["viral_hook_used"] = str(
+            content_data.get("viral_hook_used") or ""
+        ).strip()
+
         # ---------------------------------------------
         # 10. Normalisasi dan validasi hasil
         # ---------------------------------------------
 
         content_data = _normalize_threads(
-            content_data
+            content_data,
+            affiliate_url=affiliate_url,
         )
 
         content_data = _validate_platform_content(

@@ -1,9 +1,15 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import {
+  resolveApiBase,
+  parseJsonResponse,
+  publishFacebookJobRequest,
+  publishApprovedFacebookBatch,
+} from '../services/facebookApi'
 
 
-const api = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+const api = resolveApiBase()
 
 const jobs = ref([])
 const loading = ref(false)
@@ -81,11 +87,7 @@ async function loadJobs() {
   try {
     const response = await fetch(`${api}/publishing/approvals`)
 
-    if (!response.ok) {
-      throw new Error('Gagal mengambil data approval')
-    }
-
-    const data = await response.json()
+    const data = await parseJsonResponse(response, 'Gagal mengambil data approval')
     jobs.value = data.jobs || []
   } catch (err) {
     error.value = err.message
@@ -132,6 +134,12 @@ async function processApproval(job, action) {
 const approvedThreadsCount = computed(() => {
   return jobs.value.filter(
     j => j.platform === 'threads' && j.status === 'approved'
+  ).length
+})
+
+const approvedFacebookCount = computed(() => {
+  return jobs.value.filter(
+    j => j.platform === 'facebook' && j.status === 'approved'
   ).length
 })
 
@@ -211,6 +219,54 @@ async function publishAllApprovedThreads() {
   }
 }
 
+async function publishFacebookJob(job, allowRetry = false) {
+  const label = allowRetry ? 'mencoba publish ulang' : 'mempublikasikan'
+  if (!confirm(`Yakin ingin ${label} job Facebook ini sekarang?`)) {
+    return
+  }
+
+  publishingJobId.value = job.id
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const data = await publishFacebookJobRequest(job.id, allowRetry)
+    notice.value = data.permalink
+      ? `Berhasil dipublikasikan ke Facebook: ${data.permalink}`
+      : `Berhasil dipublikasikan ke Facebook (Post ID: ${data.platform_post_id}).`
+    await loadJobs()
+  } catch (err) {
+    error.value = err.message
+    await loadJobs()
+  } finally {
+    publishingJobId.value = ''
+  }
+}
+
+async function publishAllApprovedFacebook() {
+  if (!approvedFacebookCount.value || batchPublishing.value) return
+  if (!confirm(`Publish ${approvedFacebookCount.value} job Facebook yang sudah disetujui?`)) {
+    return
+  }
+
+  batchPublishing.value = true
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const data = await publishApprovedFacebookBatch(10)
+    notice.value = `Proses Facebook selesai: ${data.published_count} berhasil, ${data.failed_count} gagal.`
+    if (data.failed_count > 0 && data.failed?.[0]?.error) {
+      error.value = `Sebagian gagal: ${data.failed[0].error}`
+    }
+    await loadJobs()
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    batchPublishing.value = false
+  }
+}
+
 function formatDate(value) {
   if (!value) return '-'
 
@@ -245,6 +301,19 @@ onMounted(loadJobs)
             batchPublishing
               ? 'Mempublikasikan...'
               : `Publish ${approvedThreadsCount} Threads Approved`
+          }}
+        </button>
+
+        <button
+          v-if="approvedFacebookCount > 0"
+          class="publish-btn"
+          @click="publishAllApprovedFacebook"
+          :disabled="batchPublishing || loading"
+        >
+          {{
+            batchPublishing
+              ? 'Mempublikasikan...'
+              : `Publish ${approvedFacebookCount} Facebook Approved`
           }}
         </button>
 
@@ -440,6 +509,24 @@ onMounted(loadJobs)
                 class="publish-btn"
                 :disabled="publishingJobId === job.id || batchPublishing"
                 @click="publishThreadsJob(job, true)"
+              >
+                {{ publishingJobId === job.id ? 'Publishing...' : 'Coba Publish Ulang' }}
+              </button>
+
+              <button
+                v-if="job.platform === 'facebook' && job.status === 'approved'"
+                class="publish-btn"
+                :disabled="publishingJobId === job.id || batchPublishing"
+                @click="publishFacebookJob(job, false)"
+              >
+                {{ publishingJobId === job.id ? 'Publishing...' : 'Publish ke Facebook' }}
+              </button>
+
+              <button
+                v-if="job.platform === 'facebook' && job.status === 'failed'"
+                class="publish-btn"
+                :disabled="publishingJobId === job.id || batchPublishing"
+                @click="publishFacebookJob(job, true)"
               >
                 {{ publishingJobId === job.id ? 'Publishing...' : 'Coba Publish Ulang' }}
               </button>

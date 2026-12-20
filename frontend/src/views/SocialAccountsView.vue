@@ -3,17 +3,22 @@
 
 import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import {
+  resolveApiBase,
+  parseJsonResponse,
+  startFacebookOAuth,
+  refreshFacebookAccountToken,
+} from '../services/facebookApi'
 
 const route = useRoute()
 const router = useRouter()
 
-const api = (
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-).replace(/\/+$/, '')
+const api = resolveApiBase()
 
 const lastUpdated = ref(null)
 const loading = ref(false)
 const connectingThreads = ref(false)
+const connectingFacebook = ref(false)
 const actionAccountId = ref('')
 const notice = ref('')
 const error = ref('')
@@ -39,12 +44,10 @@ async function loadAccounts() {
       fetch(`${api}/social-accounts`)
     ])
 
-    if (!statusResponse.ok || !accountsResponse.ok) {
-      throw new Error('Gagal mengambil data akun sosial media.')
-    }
-
-    const statusData = await statusResponse.json()
-    const accountsData = await accountsResponse.json()
+    const [statusData, accountsData] = await Promise.all([
+      parseJsonResponse(statusResponse, 'Gagal mengambil status akun sosial media.'),
+      parseJsonResponse(accountsResponse, 'Gagal mengambil daftar akun sosial media.'),
+    ])
 
     platforms.value = statusData.platforms || {}
     accounts.value = accountsData.accounts || []
@@ -66,13 +69,7 @@ async function viewAccount(account) {
       `${api}/social-accounts/${account.id}`
     )
 
-    const data = await response.json()
-
-    if (!response.ok) {
-      throw new Error(
-        data.detail || 'Gagal mengambil detail akun.'
-      )
-    }
+    const data = await parseJsonResponse(response, 'Gagal mengambil detail akun.')
 
     selectedAccount.value = data.account
   } catch (err) {
@@ -89,9 +86,9 @@ async function connectThreads() {
 
   try {
     const response = await fetch(`${api}/oauth/threads/start`)
-    const data = await response.json().catch(() => ({}))
+    const data = await parseJsonResponse(response, 'Gagal memulai otorisasi Threads.')
 
-    if (!response.ok || !data.authorization_url) {
+    if (!data.authorization_url) {
       throw new Error(data.detail || 'Gagal memulai otorisasi Threads.')
     }
 
@@ -99,6 +96,39 @@ async function connectThreads() {
   } catch (err) {
     error.value = err.message || 'Gagal menghubungkan akun Threads.'
     connectingThreads.value = false
+  }
+}
+
+async function connectFacebook() {
+  connectingFacebook.value = true
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const data = await startFacebookOAuth()
+    window.location.href = data.authorization_url
+  } catch (err) {
+    error.value = err.message || 'Gagal menghubungkan akun Facebook.'
+    connectingFacebook.value = false
+  }
+}
+
+async function refreshFacebookToken(account) {
+  actionAccountId.value = account.id
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const data = await refreshFacebookAccountToken(account.id)
+    notice.value = `Token Facebook untuk ${account.account_label || account.platform} berhasil diverifikasi.`
+    await loadAccounts()
+    if (selectedAccount.value?.id === account.id) {
+      selectedAccount.value = data.account
+    }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    actionAccountId.value = ''
   }
 }
 
@@ -111,11 +141,7 @@ async function refreshToken(account) {
     const response = await fetch(`${api}/social-accounts/${account.id}/refresh`, {
       method: 'POST'
     })
-    const data = await response.json().catch(() => ({}))
-
-    if (!response.ok) {
-      throw new Error(data.detail || 'Gagal memperbarui token akun.')
-    }
+    const data = await parseJsonResponse(response, 'Gagal memperbarui token akun.')
 
     notice.value = `Token untuk ${account.account_label || account.platform} berhasil diperbarui.`
     await loadAccounts()
@@ -142,11 +168,7 @@ async function disconnectAccount(account) {
     const response = await fetch(`${api}/social-accounts/${account.id}/disconnect`, {
       method: 'POST'
     })
-    const data = await response.json().catch(() => ({}))
-
-    if (!response.ok) {
-      throw new Error(data.detail || 'Gagal memutuskan koneksi akun.')
-    }
+    const data = await parseJsonResponse(response, 'Gagal memutuskan koneksi akun.')
 
     notice.value = `Akun ${account.account_label || account.platform} berhasil diputuskan.`
     await loadAccounts()
@@ -162,16 +184,28 @@ async function disconnectAccount(account) {
 
 function handleOAuthCallbackQuery() {
   const oauthStatus = route.query.threads_oauth
-  if (!oauthStatus) return
+  const fbOauthStatus = route.query.facebook_oauth
 
-  if (oauthStatus === 'success') {
-    const accountName = route.query.account || 'Threads'
-    notice.value = `Akun ${accountName} berhasil dihubungkan.`
-  } else if (oauthStatus === 'error') {
-    error.value = String(route.query.message || 'Otorisasi Threads gagal.')
+  if (oauthStatus) {
+    if (oauthStatus === 'success') {
+      const accountName = route.query.account || 'Threads'
+      notice.value = `Akun ${accountName} berhasil dihubungkan.`
+    } else if (oauthStatus === 'error') {
+      error.value = String(route.query.message || 'Otorisasi Threads gagal.')
+    }
+    router.replace({ query: {} })
+    return
   }
 
-  router.replace({ query: {} })
+  if (fbOauthStatus) {
+    if (fbOauthStatus === 'success') {
+      const accountName = route.query.account || 'Facebook'
+      notice.value = `Akun Facebook (${accountName}) berhasil dihubungkan.`
+    } else if (fbOauthStatus === 'error') {
+      error.value = String(route.query.message || 'Otorisasi Facebook gagal.')
+    }
+    router.replace({ query: {} })
+  }
 }
 
 onMounted(() => {
@@ -266,6 +300,21 @@ onMounted(() => {
             }}
           </button>
 
+          <button
+            v-else-if="platform.id === 'facebook'"
+            class="connect-btn"
+            :disabled="connectingFacebook"
+            @click="connectFacebook"
+          >
+            {{
+              connectingFacebook
+                ? 'Mengarahkan ke Facebook...'
+                : platforms.facebook?.connected
+                  ? 'Hubungkan Ulang Facebook'
+                  : 'Hubungkan Facebook'
+            }}
+          </button>
+
           <span v-else class="coming-soon">
             OAuth segera hadir
           </span>
@@ -307,6 +356,15 @@ onMounted(() => {
               @click="refreshToken(account)"
             >
               {{ actionAccountId === account.id ? 'Memproses...' : 'Refresh Token' }}
+            </button>
+
+            <button
+              v-else-if="account.platform === 'facebook' && account.connection_status === 'connected'"
+              class="detail-btn"
+              :disabled="actionAccountId === account.id"
+              @click="refreshFacebookToken(account)"
+            >
+              {{ actionAccountId === account.id ? 'Memproses...' : 'Verifikasi Token' }}
             </button>
 
             <button

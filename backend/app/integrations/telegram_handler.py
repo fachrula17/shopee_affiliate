@@ -17,6 +17,7 @@ from app.integrations.telegram_service import (
     edit_telegram_message,
     send_telegram_message,
 )
+from app.integrations.facebook_publisher import publish_facebook_job
 from app.integrations.threads_publisher import publish_threads_job
 from app.services.database import db
 from app.services.scheduler_service import process_waiting_products
@@ -56,6 +57,17 @@ async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
                 chat_id=chat_id,
                 message=(
                     "✅ <b>Auto-Publish Threads Berhasil!</b>\n"
+                    f"Job ID: <code>{html.escape(str(job_id))}</code>\n"
+                    f"Post: {html.escape(str(permalink))}"
+                ),
+            )
+        elif platform == "facebook":
+            pub_result = await asyncio.to_thread(publish_facebook_job, job_id)
+            permalink = pub_result.get("permalink") or pub_result.get("platform_post_id")
+            await send_telegram_message(
+                chat_id=chat_id,
+                message=(
+                    "✅ <b>Auto-Publish Facebook Berhasil!</b>\n"
                     f"Job ID: <code>{html.escape(str(job_id))}</code>\n"
                     f"Post: {html.escape(str(permalink))}"
                 ),

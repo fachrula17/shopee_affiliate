@@ -72,6 +72,7 @@ from app.services.social_account_service import (
     get_social_account_by_id,
     disconnect_social_account,
 )
+from app.integrations.facebook_routes import router as facebook_router
 from app.services.browserless_service import (
     is_browserless_configured,
     test_browserless_connection,
@@ -110,6 +111,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(facebook_router)
 
 telegram_polling_task = None
 daily_scheduler_task = None
