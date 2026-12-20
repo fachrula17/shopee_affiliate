@@ -6,6 +6,7 @@ from uuid import uuid4
 from app.agents.social_admin_agent import (
     _generate_safe_threads_comment,
     check_text_safety,
+    get_comment_cooldown_info,
     get_social_admin_shift_info,
     is_within_active_hours,
     match_relevant_product,
@@ -240,13 +241,66 @@ class SocialAdminThreadsTests(unittest.TestCase):
             res = run_threads_social_admin_cycle(force=False, now=active_dt)
 
         self.assertTrue(res["success"])
+        # Maksimal 1 komentar per siklus agar jeda 15 menit terjaga
         self.assertEqual(res["auto_replies_posted"], 1)
-        self.assertEqual(res["viral_comments_posted"], 1)
-        self.assertTrue(any("threads_keyword_search" in w for w in res["permission_warnings"]))
-        # Komentar toxic harus di-skip, target manual berubah jadi commented
+        self.assertEqual(res["viral_comments_posted"], 0)
+        # Komentar #1 diposting, jadi loop langsung berhenti (komentar toxic #2 belum diproses sampai siklus berikutnya)
         skipped = [r for r in store["social_admin_logs"] if r.get("status") == "skipped"]
-        self.assertEqual(len(skipped), 1)
+        self.assertEqual(len(skipped), 0)
+        self.assertEqual(store["social_admin_targets"][0]["status"], "pending")
+
+        # Simulasikan timestamp log posted pada 08:30 WIB lalu jalankan ulang 5 menit kemudian (08:35 WIB) -> cooldown
+        for row in store["social_admin_logs"]:
+            if row.get("status") == "posted":
+                row["created_at"] = active_dt.astimezone(timezone.utc).isoformat()
+
+        cd_info = get_comment_cooldown_info(active_dt, now=active_dt + timedelta(minutes=5))
+        self.assertFalse(cd_info["can_comment"])
+        self.assertEqual(cd_info["remaining_minutes"], 10)
+
+        with patch(
+            "app.agents.social_admin_agent.get_connected_social_account",
+            return_value={"access_token": "tok_threads", "account": {"account_label": "@fachrul_a17"}},
+        ), patch("app.agents.social_admin_agent.db", return_value=fake_db):
+            cd_res = run_threads_social_admin_cycle(force=True, now=active_dt + timedelta(minutes=5))
+
+        self.assertEqual(cd_res["status"], "cooldown")
+        self.assertEqual(cd_res["cooldown"]["remaining_minutes"], 10)
+
+        # Setelah 15 menit (08:45 WIB), komentar berikutnya (viral target) boleh dikirim
+        later_client = MagicMock()
+        later_client.__enter__.return_value = later_client
+        later_client.get.side_effect = [
+            me_resp,
+            own_posts_resp,
+            replies_resp,
+            kw_403_resp,
+            meta_resp,
+        ]
+        later_client.post.side_effect = [create_resp, pub_resp]
+
+        with patch(
+            "app.agents.social_admin_agent.get_connected_social_account",
+            return_value={"access_token": "tok_threads", "account": {"account_label": "@fachrul_a17"}},
+        ), patch("app.agents.social_admin_agent.db", return_value=fake_db), patch(
+            "app.agents.social_admin_agent.httpx.Client", return_value=later_client
+        ), patch(
+            "app.agents.social_admin_agent._fetch_live_viral_topics", return_value=["tumbler harian"]
+        ), patch("app.agents.social_admin_agent.time.sleep", return_value=None), patch(
+            "app.agents.social_admin_agent.generate_json",
+            return_value={
+                "comment": "Betul, tumbler tahan dingin bikin kerja makin semangat. Cek referensi ini: https://s.shopee.co.id/tumbler900",
+                "include_affiliate_link": True,
+            },
+        ):
+            res_later = run_threads_social_admin_cycle(force=False, now=active_dt + timedelta(minutes=15))
+
+        self.assertTrue(res_later["success"])
+        self.assertEqual(res_later["viral_comments_posted"], 1)
+        self.assertTrue(any("threads_keyword_search" in w for w in res_later["permission_warnings"]))
         self.assertEqual(store["social_admin_targets"][0]["status"], "commented")
+        skipped_after = [r for r in store["social_admin_logs"] if r.get("status") == "skipped"]
+        self.assertEqual(len(skipped_after), 1)
 
 
 if __name__ == "__main__":

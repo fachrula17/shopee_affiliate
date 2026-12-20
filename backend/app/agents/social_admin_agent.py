@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import time
@@ -14,6 +15,7 @@ from app.services.social_account_service import get_connected_social_account
 WIB_TZ = timezone(timedelta(hours=7))
 THREADS_GRAPH_BASE = "https://graph.threads.net/v1.0"
 MAX_THREADS_TEXT_LENGTH = 500
+COMMENT_COOLDOWN_MINUTES = max(1, int(os.getenv("SOCIAL_ADMIN_COMMENT_COOLDOWN_MINUTES", "15")))
 
 # Jadwal aktif harian (WIB):
 # Senin - Jumat: 08:00 - 10:00, 12:00 - 13:00, 18:00 - 21:00
@@ -547,15 +549,23 @@ def _get_existing_logged_ids(client) -> tuple[set[str], set[str], set[str]]:
     try:
         resp = (
             client.table("social_admin_logs")
-            .select("target_post_id, target_comment_id, product_id, status")
+            .select("action_type, target_post_id, target_comment_id, product_id, status")
             .order("created_at", desc=True)
             .limit(200)
             .execute()
         )
         for row in resp.data or []:
-            if row.get("target_post_id") and row.get("status") in ("posted", "blocked_safety", "skipped"):
+            if (
+                row.get("action_type") == "viral_comment"
+                and row.get("target_post_id")
+                and row.get("status") in ("posted", "blocked_safety", "skipped")
+            ):
                 post_ids.add(str(row["target_post_id"]))
-            if row.get("target_comment_id") and row.get("status") in ("posted", "blocked_safety", "skipped"):
+            if (
+                row.get("action_type") == "auto_reply"
+                and row.get("target_comment_id")
+                and row.get("status") in ("posted", "blocked_safety", "skipped")
+            ):
                 comment_ids.add(str(row["target_comment_id"]))
             if row.get("product_id") and len(recent_product_ids) < 5:
                 recent_product_ids.add(str(row["product_id"]))
@@ -628,6 +638,73 @@ def _fetch_pending_manual_targets(client, limit: int = 5) -> list[dict]:
         return []
 
 
+def _parse_iso_utc(raw_value: str | None) -> datetime | None:
+    if not raw_value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw_value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _get_last_posted_comment_time(client) -> datetime | None:
+    try:
+        resp = (
+            client.table("social_admin_logs")
+            .select("created_at, status, platform")
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+        )
+        for row in resp.data or []:
+            if row.get("platform") not in (None, "threads"):
+                continue
+            if row.get("status") != "posted":
+                continue
+            parsed = _parse_iso_utc(row.get("created_at"))
+            if parsed is not None:
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
+def get_comment_cooldown_info(
+    last_posted_at: datetime | None,
+    now: datetime | None = None,
+    cooldown_minutes: int | None = None,
+) -> dict:
+    wait_minutes = max(1, int(cooldown_minutes if cooldown_minutes is not None else COMMENT_COOLDOWN_MINUTES))
+    current_utc = _now_wib(now).astimezone(timezone.utc)
+
+    if last_posted_at is None:
+        return {
+            "cooldown_minutes": wait_minutes,
+            "can_comment": True,
+            "last_posted_at": None,
+            "next_allowed_at": None,
+            "remaining_seconds": 0,
+            "remaining_minutes": 0,
+        }
+
+    last_utc = last_posted_at.astimezone(timezone.utc)
+    next_allowed = last_utc + timedelta(minutes=wait_minutes)
+    remaining_seconds = max(0, int((next_allowed - current_utc).total_seconds()))
+    can_comment = remaining_seconds == 0
+
+    return {
+        "cooldown_minutes": wait_minutes,
+        "can_comment": can_comment,
+        "last_posted_at": last_utc.isoformat(),
+        "next_allowed_at": next_allowed.astimezone(WIB_TZ).strftime("%H:%M WIB") if not can_comment else None,
+        "remaining_seconds": remaining_seconds,
+        "remaining_minutes": math.ceil(remaining_seconds / 60) if remaining_seconds > 0 else 0,
+    }
+
+
 def _mark_manual_target(client, target_id: str | None, status: str, error_message: str | None = None) -> None:
     if not target_id:
         return
@@ -689,8 +766,33 @@ def run_threads_social_admin_cycle(
         connection = get_connected_social_account(platform="threads")
         access_token = connection["access_token"]
         client = db()
+
+        # Jaga jeda minimal 15 menit antar komentar yang dipublikasikan
+        last_posted_at = _get_last_posted_comment_time(client)
+        cooldown = get_comment_cooldown_info(last_posted_at, now=now)
+        if not cooldown["can_comment"]:
+            return {
+                "success": True,
+                "status": "cooldown",
+                "message": (
+                    f"Jeda komentar aktif: tunggu {cooldown['remaining_minutes']} menit lagi "
+                    f"(boleh komentar berikutnya pukul {cooldown['next_allowed_at']})."
+                ),
+                "shift": shift,
+                "cooldown": cooldown,
+                "viral_comments_posted": 0,
+                "auto_replies_posted": 0,
+                "blocked_safety_count": 0,
+                "viral_comments": [],
+                "auto_replies": [],
+                "blocked_safety": [],
+                "permission_warnings": [],
+                "errors": [],
+            }
+
         products = _list_available_products(client)
         logged_posts, logged_comments, recent_prod_ids = _get_existing_logged_ids(client)
+        comment_sent_this_cycle = False
 
         with httpx.Client(timeout=20.0) as http_client:
             me_resp = http_client.get(
@@ -715,7 +817,7 @@ def run_threads_social_admin_cycle(
             if own_posts_resp.is_success:
                 own_posts = own_posts_resp.json().get("data") or []
                 for own_post in own_posts:
-                    if len(replies_posted) >= max_auto_replies:
+                    if comment_sent_this_cycle or len(replies_posted) >= max_auto_replies:
                         break
                     post_id = str(own_post.get("id") or "")
                     if not post_id:
@@ -742,7 +844,7 @@ def run_threads_social_admin_cycle(
                         continue
 
                     for reply_item in replies_resp.json().get("data") or []:
-                        if len(replies_posted) >= max_auto_replies:
+                        if comment_sent_this_cycle or len(replies_posted) >= max_auto_replies:
                             break
                         comment_id = str(reply_item.get("id") or "")
                         commenter = str(reply_item.get("username") or "").lstrip("@").lower()
@@ -826,38 +928,44 @@ def run_threads_social_admin_cycle(
                         }
                         _safe_insert_log(client, log_row)
                         replies_posted.append(log_row)
+                        # Maksimal 1 komentar per siklus agar jeda 15 menit selalu terjaga
+                        comment_sent_this_cycle = True
 
             # ------------------------------------------------------------------
             # 2. KOMENTAR TOPIK / POSTINGAN YANG LAGI RAMAI / VIRAL
             # ------------------------------------------------------------------
-            _RUNTIME_STATE["current_activity"] = "Mencari topik & postingan viral Threads..."
-            viral_candidates: list[dict] = []
+            if comment_sent_this_cycle:
+                viral_candidates = []
+            else:
+                _RUNTIME_STATE["current_activity"] = "Mencari topik & postingan viral Threads..."
+                viral_candidates = []
 
             # 2a. Target manual dari tabel social_admin_targets
-            for target in _fetch_pending_manual_targets(client, limit=max_viral_comments * 2):
-                pid = target.get("target_post_id")
-                if not pid:
-                    _mark_manual_target(
-                        client,
-                        target.get("id"),
-                        "failed",
-                        "Target memerlukan ID media Threads numerik untuk reply_to_id.",
-                    )
-                    continue
-                if str(pid) in logged_posts:
-                    _mark_manual_target(client, target.get("id"), "skipped", "Sudah pernah dikomentari.")
-                    continue
-                viral_candidates.append({
-                    "target_row_id": target.get("id"),
-                    "post_id": str(pid),
-                    "username": None,
-                    "text": target.get("source_text") or target.get("topic_keyword") or "Topik viral",
-                    "permalink": target.get("target_url"),
-                    "topic_keyword": target.get("topic_keyword") or "viral_manual",
-                })
+            if not comment_sent_this_cycle:
+                for target in _fetch_pending_manual_targets(client, limit=max_viral_comments * 2):
+                    pid = target.get("target_post_id")
+                    if not pid:
+                        _mark_manual_target(
+                            client,
+                            target.get("id"),
+                            "failed",
+                            "Target memerlukan ID media Threads numerik untuk reply_to_id.",
+                        )
+                        continue
+                    if str(pid) in logged_posts:
+                        _mark_manual_target(client, target.get("id"), "skipped", "Sudah pernah dikomentari.")
+                        continue
+                    viral_candidates.append({
+                        "target_row_id": target.get("id"),
+                        "post_id": str(pid),
+                        "username": None,
+                        "text": target.get("source_text") or target.get("topic_keyword") or "Topik viral",
+                        "permalink": target.get("target_url"),
+                        "topic_keyword": target.get("topic_keyword") or "viral_manual",
+                    })
 
             # 2b. Pencarian postingan viral via keyword_search + tren Indonesia
-            viral_topics = _fetch_live_viral_topics(limit=6)
+            viral_topics = [] if comment_sent_this_cycle else _fetch_live_viral_topics(limit=6)
             for topic in viral_topics:
                 if len(viral_candidates) >= max_viral_comments * 2:
                     break
@@ -901,7 +1009,7 @@ def run_threads_social_admin_cycle(
                     })
 
             for cand in viral_candidates:
-                if len(viral_posted) >= max_viral_comments:
+                if comment_sent_this_cycle or len(viral_posted) >= max_viral_comments:
                     break
                 pid = cand["post_id"]
                 if pid in logged_posts:
@@ -984,6 +1092,8 @@ def run_threads_social_admin_cycle(
                 }
                 _safe_insert_log(client, log_row)
                 viral_posted.append(log_row)
+                # Maksimal 1 komentar per siklus agar jeda 15 menit selalu terjaga
+                comment_sent_this_cycle = True
 
     except Exception as exc:
         errors.append(str(exc))
@@ -1076,6 +1186,8 @@ def get_social_admin_status(limit_logs: int = 20) -> dict:
             elif row.get("status") == "blocked_safety":
                 blocked_today += 1
 
+    cooldown_info = get_comment_cooldown_info(_get_last_posted_comment_time(client))
+
     return {
         "success": True,
         "agent": "social_admin",
@@ -1084,6 +1196,7 @@ def get_social_admin_status(limit_logs: int = 20) -> dict:
         "account_label": account_label,
         "migration_ready": migration_ready,
         "shift": shift,
+        "cooldown": cooldown_info,
         "is_running": _RUNTIME_STATE["is_running"],
         "current_activity": _RUNTIME_STATE["current_activity"],
         "last_run_at": _RUNTIME_STATE["last_run_at"],

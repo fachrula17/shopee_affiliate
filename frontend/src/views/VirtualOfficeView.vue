@@ -341,7 +341,7 @@ async function runSocialAdminCycle(force = false) {
     if (!res.ok) {
       throw new Error(data.detail || 'Gagal menjalankan Admin Sosial Media.')
     }
-    if (data.status === 'sleeping') {
+    if (data.status === 'sleeping' || data.status === 'cooldown') {
       notice.value = data.message
     } else {
       notice.value = `Admin Sosmed selesai: ${data.viral_comments_posted || 0} komentar viral, ${data.auto_replies_posted || 0} balas komentar.`
@@ -959,6 +959,17 @@ onBeforeUnmount(() => {
                 <span>Akun Threads</span>
                 <strong>
                   {{ socialAdminStatus.threads_connected ? (socialAdminStatus.account_label || 'Terhubung') : 'Belum terhubung' }}
+                </strong>
+              </div>
+
+              <div class="kv-row">
+                <span>Jeda Antar Komentar</span>
+                <strong>
+                  {{
+                    socialAdminStatus.cooldown?.can_comment === false
+                      ? `Tunggu ${socialAdminStatus.cooldown.remaining_minutes} mnt (${socialAdminStatus.cooldown.next_allowed_at})`
+                      : `Siap (${socialAdminStatus.cooldown?.cooldown_minutes || 15} menit)`
+                  }}
                 </strong>
               </div>
 

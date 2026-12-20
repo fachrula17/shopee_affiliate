@@ -367,10 +367,10 @@ async def product_worker_loop() -> None:
 async def social_admin_loop() -> None:
     """
     Background worker untuk Admin Sosial Media Threads.
-    Aktif setiap hari pada jam 08:00-10:00, 12:00-13:00, dan 18:00-21:00 WIB.
-    Di luar jam tersebut worker otomatis idle/tidur sampai jadwal berikutnya.
+    Aktif Senin-Jumat 08:00-10:00, 12:00-13:00, 18:00-21:00 WIB & Sabtu-Minggu sampai 00:00 WIB.
+    Jeda minimal antar komentar: 15 menit (default interval 900 detik).
     """
-    interval = max(60, int(os.getenv("SOCIAL_ADMIN_INTERVAL_SECONDS", "600")))
+    interval = max(60, int(os.getenv("SOCIAL_ADMIN_INTERVAL_SECONDS", "900")))
 
     while True:
         try:

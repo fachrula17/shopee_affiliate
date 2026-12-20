@@ -48,3 +48,6 @@ create table if not exists public.social_admin_targets (
 
 create index if not exists idx_social_admin_targets_status
   on public.social_admin_targets(status, created_at asc);
+
+grant select, insert, update, delete on table public.social_admin_logs to service_role;
+grant select, insert, update, delete on table public.social_admin_targets to service_role;
