@@ -17,7 +17,7 @@ MAX_THREADS_TEXT_LENGTH = 500
 
 # Jadwal aktif harian (WIB):
 # Senin - Jumat: 08:00 - 10:00, 12:00 - 13:00, 18:00 - 21:00
-# Sabtu - Minggu: 08:00 - 10:00, 12:00 - 13:00, 18:00 - 23:00
+# Sabtu - Minggu: 08:00 - 10:00, 12:00 - 13:00, 18:00 - 00:00
 ACTIVE_WINDOWS_WIB: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = (
     ((8, 0), (10, 0)),
     ((12, 0), (13, 0)),
@@ -26,7 +26,7 @@ ACTIVE_WINDOWS_WIB: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = (
 WEEKEND_ACTIVE_WINDOWS_WIB: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = (
     ((8, 0), (10, 0)),
     ((12, 0), (13, 0)),
-    ((18, 0), (23, 0)),
+    ((18, 0), (24, 0)),
 )
 
 # Filter deterministik anti-kata kasar, anti-SARA, anti-rasisme, anti-penghinaan, anti-hasutan
@@ -136,7 +136,8 @@ def _now_wib(now: datetime | None = None) -> datetime:
 
 
 def _format_window(start: tuple[int, int], end: tuple[int, int]) -> str:
-    return f"{start[0]:02d}:{start[1]:02d} - {end[0]:02d}:{end[1]:02d}"
+    end_h = 0 if end[0] == 24 else end[0]
+    return f"{start[0]:02d}:{start[1]:02d} - {end_h:02d}:{end[1]:02d}"
 
 
 def get_active_windows_for_day(
@@ -660,7 +661,7 @@ def run_threads_social_admin_cycle(
             "status": "sleeping",
             "message": (
                 f"Admin Sosial Media sedang off-shift sambil joget ({shift['now_wib_clock']}). "
-                f"Jadwal aktif hari ini: {', '.join(shift['active_windows'])} WIB (Sabtu-Minggu sampai 23:00 WIB)."
+                f"Jadwal aktif hari ini: {', '.join(shift['active_windows'])} WIB (Sabtu-Minggu sampai 00:00 WIB)."
             ),
             "shift": shift,
             "viral_comments_posted": 0,

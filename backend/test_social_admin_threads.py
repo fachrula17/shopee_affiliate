@@ -18,32 +18,38 @@ WIB = timezone(timedelta(hours=7))
 
 class SocialAdminThreadsTests(unittest.TestCase):
     def test_active_hours_schedule_wib(self):
-        # Sabtu (19 Des 2026) & Minggu (20 Des 2026): aktif sampai 23:00 WIB
+        # Sabtu (19 Des 2026) & Minggu (20 Des 2026): aktif sampai 00:00 WIB (23:59 masih aktif)
         active_times = [
             datetime(2026, 12, 19, 21, 0, tzinfo=WIB),
-            datetime(2026, 12, 19, 22, 59, tzinfo=WIB),
+            datetime(2026, 12, 19, 23, 59, tzinfo=WIB),
             datetime(2026, 12, 20, 8, 0, tzinfo=WIB),
             datetime(2026, 12, 20, 9, 59, tzinfo=WIB),
             datetime(2026, 12, 20, 12, 30, tzinfo=WIB),
             datetime(2026, 12, 20, 18, 0, tzinfo=WIB),
             datetime(2026, 12, 20, 21, 30, tzinfo=WIB),
-            datetime(2026, 12, 20, 22, 59, tzinfo=WIB),
+            datetime(2026, 12, 20, 23, 0, tzinfo=WIB),
+            datetime(2026, 12, 20, 23, 59, tzinfo=WIB),
             # Senin (21 Des 2026): aktif sampai 21:00 WIB
             datetime(2026, 12, 21, 20, 59, tzinfo=WIB),
         ]
         for dt in active_times:
             self.assertTrue(is_within_active_hours(dt), f"Harus aktif pada {dt}")
             self.assertEqual(get_social_admin_shift_info(dt)["office_status"], "active_shift")
+        self.assertIn(
+            "18:00 - 00:00",
+            get_social_admin_shift_info(datetime(2026, 12, 20, 23, 0, tzinfo=WIB))["active_windows"],
+        )
 
         offshift_times = [
-            datetime(2026, 12, 19, 23, 0, tzinfo=WIB),
+            datetime(2026, 12, 19, 0, 0, tzinfo=WIB),
+            datetime(2026, 12, 20, 0, 0, tzinfo=WIB),
             datetime(2026, 12, 20, 7, 59, tzinfo=WIB),
             datetime(2026, 12, 20, 10, 0, tzinfo=WIB),
             datetime(2026, 12, 20, 11, 59, tzinfo=WIB),
             datetime(2026, 12, 20, 13, 0, tzinfo=WIB),
             datetime(2026, 12, 20, 17, 59, tzinfo=WIB),
-            datetime(2026, 12, 20, 23, 0, tzinfo=WIB),
-            # Senin (21 Des 2026): setelah 21:00 sudah off-shift (joget)
+            # Senin (21 Des 2026): tepat 00:00 dan setelah 21:00 sudah off-shift (joget)
+            datetime(2026, 12, 21, 0, 0, tzinfo=WIB),
             datetime(2026, 12, 21, 21, 0, tzinfo=WIB),
             datetime(2026, 12, 21, 22, 40, tzinfo=WIB),
         ]

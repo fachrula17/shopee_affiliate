@@ -68,7 +68,7 @@ const AGENT_META = {
   },
   social_admin: {
     title: 'Admin Sosial Media (Threads)',
-    desc: 'Aktif Senin-Jumat 08:00-10:00, 12:00-13:00, 18:00-21:00 WIB & Sabtu-Minggu sampai 23:00 WIB. Di luar shift: berdiri sambil joget.'
+    desc: 'Aktif Senin-Jumat 08:00-10:00, 12:00-13:00, 18:00-21:00 WIB & Sabtu-Minggu sampai 00:00 WIB. Di luar shift: berdiri sambil joget.'
   }
 }
 
