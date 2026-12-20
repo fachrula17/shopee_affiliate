@@ -964,8 +964,17 @@ def run_threads_social_admin_cycle(
                         "topic_keyword": target.get("topic_keyword") or "viral_manual",
                     })
 
-            # 2b. Pencarian postingan viral via keyword_search + tren Indonesia
+            # 2b. Pencarian postingan viral via keyword_search + tren Indonesia + fallback produk/lifestyle
             viral_topics = [] if comment_sent_this_cycle else _fetch_live_viral_topics(limit=6)
+            if not comment_sent_this_cycle:
+                for kw in _DEFAULT_TREND_KEYWORDS:
+                    if kw.casefold() not in {t.casefold() for t in viral_topics}:
+                        viral_topics.append(kw)
+                for kw in ("rekomendasi", "shopee", "viral", "indonesia"):
+                    if kw.casefold() not in {t.casefold() for t in viral_topics}:
+                        viral_topics.append(kw)
+
+            own_only_hits = 0
             for topic in viral_topics:
                 if len(viral_candidates) >= max_viral_comments * 2:
                     break
@@ -998,6 +1007,7 @@ def run_threads_social_admin_cycle(
                     if not pid or not body or pid in logged_posts:
                         continue
                     if author and own_username and author == own_username:
+                        own_only_hits += 1
                         continue
                     viral_candidates.append({
                         "target_row_id": None,
@@ -1007,6 +1017,15 @@ def run_threads_social_admin_cycle(
                         "permalink": post.get("permalink"),
                         "topic_keyword": topic,
                     })
+
+            if not comment_sent_this_cycle and not viral_candidates and own_only_hits > 0:
+                warn = (
+                    f"Izin 'threads_keyword_search' sudah aktif (200 OK), namun Meta hanya mengembalikan {own_only_hits} postingan milik akun sendiri (@{own_username}). "
+                    "Untuk mencari postingan publik akun lain secara otomatis, pastikan mode aplikasi Meta sudah Live dan ajukan Advanced Access / App Review untuk threads_keyword_search — "
+                    "atau tambahkan ID media Threads publik di form Target Postingan Viral."
+                )
+                if warn not in permission_warnings:
+                    permission_warnings.append(warn)
 
             for cand in viral_candidates:
                 if comment_sent_this_cycle or len(viral_posted) >= max_viral_comments:
