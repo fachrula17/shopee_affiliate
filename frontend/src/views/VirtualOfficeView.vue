@@ -22,6 +22,12 @@ const error = ref('')
 const notice = ref('')
 const realtimeActive = ref(false)
 const lastSyncTime = ref('')
+const socialAdminStatus = ref(null)
+const socialAdminRunning = ref(false)
+const targetInput = ref('')
+const targetTopic = ref('')
+const targetSourceText = ref('')
+const addingTarget = ref(false)
 
 let pollTimer = null
 let realtimeChannel = null
@@ -59,6 +65,10 @@ const AGENT_META = {
   publishing: {
     title: 'Publishing Agent',
     desc: 'Menyiapkan antrean publishing_jobs dan mengirim notifikasi Telegram.'
+  },
+  social_admin: {
+    title: 'Admin Sosial Media (Threads)',
+    desc: 'Aktif Senin-Jumat 08:00-10:00, 12:00-13:00, 18:00-21:00 WIB & Sabtu-Minggu sampai 23:00 WIB. Di luar shift: berdiri sambil joget.'
   }
 }
 
@@ -70,7 +80,8 @@ const AGENT_TABS = [
   'design',
   'video',
   'quality',
-  'publishing'
+  'publishing',
+  'social_admin'
 ]
 
 const RUN_STATUS_LABELS = {
@@ -231,6 +242,7 @@ async function loadInitialData() {
       await loadRunDetail(selectedRunId.value)
     }
 
+    await loadSocialAdminStatus()
     syncPolling()
   } catch (err) {
     error.value = err.message || 'Gagal memuat Virtual Office.'
@@ -296,6 +308,82 @@ async function refreshRunsList() {
     knownRunIds = new Set(list.map(run => run.id))
   } catch {
     // Abaikan error refresh background.
+  }
+}
+
+async function loadSocialAdminStatus() {
+  try {
+    const res = await fetch(`${api}/social-admin/threads/status`)
+    if (!res.ok) return
+    const data = await res.json()
+    socialAdminStatus.value = data
+  } catch {
+    // Abaikan error sementara saat background sync.
+  }
+}
+
+async function runSocialAdminCycle(force = false) {
+  if (socialAdminRunning.value) return
+  socialAdminRunning.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await fetch(`${api}/social-admin/threads/run-cycle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        force,
+        max_viral_comments: 2,
+        max_auto_replies: 3
+      })
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || 'Gagal menjalankan Admin Sosial Media.')
+    }
+    if (data.status === 'sleeping') {
+      notice.value = data.message
+    } else {
+      notice.value = `Admin Sosmed selesai: ${data.viral_comments_posted || 0} komentar viral, ${data.auto_replies_posted || 0} balas komentar.`
+    }
+    await loadSocialAdminStatus()
+  } catch (err) {
+    error.value = err.message || 'Gagal menjalankan Admin Sosial Media.'
+  } finally {
+    socialAdminRunning.value = false
+  }
+}
+
+async function submitViralTarget() {
+  if (!targetInput.value.trim() || addingTarget.value) return
+  addingTarget.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await fetch(`${api}/social-admin/threads/targets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_input: targetInput.value.trim(),
+        topic_keyword: targetTopic.value.trim() || null,
+        source_text: targetSourceText.value.trim() || null
+      })
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || 'Gagal menambahkan target Threads viral.')
+    }
+    targetInput.value = ''
+    targetTopic.value = ''
+    targetSourceText.value = ''
+    notice.value = data.requires_numeric_id
+      ? 'Target disimpan, namun diperlukan ID numerik Threads agar reply_to_id dapat diproses.'
+      : 'Target postingan viral Threads ditambahkan ke antrean Admin Sosial Media.'
+    await loadSocialAdminStatus()
+  } catch (err) {
+    error.value = err.message || 'Gagal menambahkan target Threads.'
+  } finally {
+    addingTarget.value = false
   }
 }
 
@@ -402,6 +490,7 @@ function syncPolling() {
 
   pollTimer = setInterval(async () => {
     await refreshRunsList()
+    await loadSocialAdminStatus()
 
     if (selectedRunId.value) {
       await loadRunDetail(selectedRunId.value)
@@ -735,6 +824,7 @@ onBeforeUnmount(() => {
           :tasks="currentTasks"
           :run-status="currentStatus"
           :selected-agent="selectedAgent"
+          :social-admin-status="socialAdminStatus"
           @select-agent="agent => (selectedAgent = agent)"
         />
       </div>
@@ -834,6 +924,140 @@ onBeforeUnmount(() => {
                 <RouterLink to="/approval" class="launch-btn link-btn">
                   Tinjau &amp; Publish Sekarang
                 </RouterLink>
+              </div>
+            </div>
+          </template>
+
+          <template v-else-if="selectedAgent === 'social_admin'">
+            <div v-if="!socialAdminStatus" class="empty-inspector">
+              Memuat status Admin Sosial Media Threads...
+            </div>
+
+            <div v-else class="social-admin-panel">
+              <div class="kv-row">
+                <span>Status Shift ({{ socialAdminStatus.shift?.now_wib_clock }})</span>
+                <span
+                  class="status-chip"
+                  :class="socialAdminStatus.is_running ? 'chip-running' : (socialAdminStatus.shift?.is_active_window ? 'chip-approved' : 'chip-waiting_approval')"
+                >
+                  {{
+                    socialAdminStatus.is_running
+                      ? 'Sedang Berjalan...'
+                      : (socialAdminStatus.shift?.is_active_window
+                          ? `Aktif (${socialAdminStatus.shift?.current_window})`
+                          : '💃 Off-Shift (Joget)')
+                  }}
+                </span>
+              </div>
+
+              <div class="kv-row">
+                <span>Jadwal Aktif ({{ socialAdminStatus.shift?.is_weekend ? 'Akhir Pekan' : 'Hari Kerja' }})</span>
+                <span>{{ (socialAdminStatus.shift?.active_windows || []).join(' · ') }} WIB</span>
+              </div>
+
+              <div class="kv-row">
+                <span>Akun Threads</span>
+                <strong>
+                  {{ socialAdminStatus.threads_connected ? (socialAdminStatus.account_label || 'Terhubung') : 'Belum terhubung' }}
+                </strong>
+              </div>
+
+              <div class="kv-row">
+                <span>Filter Keamanan</span>
+                <small>Anti Kata Kasar · Anti SARA/Rasis · Anti Hina/Hasut</small>
+              </div>
+
+              <div class="kv-row">
+                <span>Aktivitas Hari Ini</span>
+                <strong>
+                  {{ socialAdminStatus.stats?.viral_today || 0 }} Viral ·
+                  {{ socialAdminStatus.stats?.replies_today || 0 }} Balas ·
+                  {{ socialAdminStatus.stats?.blocked_safety_today || 0 }} Diblokir
+                </strong>
+              </div>
+
+              <div v-if="!socialAdminStatus.migration_ready" class="approval-callout">
+                <p>
+                  Jalankan SQL migration <code>supabase/migrations/20261220_social_admin_threads.sql</code> di Supabase agar log &amp; target antrean tersimpan permanen.
+                </p>
+              </div>
+
+              <div
+                v-for="(warn, idx) in socialAdminStatus.permission_warnings || []"
+                :key="idx"
+                class="approval-callout"
+              >
+                <p>{{ warn }}</p>
+              </div>
+
+              <div class="social-admin-actions">
+                <button
+                  type="button"
+                  class="launch-btn"
+                  :disabled="socialAdminRunning"
+                  @click="runSocialAdminCycle(true)"
+                >
+                  {{ socialAdminRunning ? 'Menjalankan...' : '▶ Test Jalankan Sekarang' }}
+                </button>
+                <button
+                  type="button"
+                  class="secondary-btn"
+                  :disabled="socialAdminRunning"
+                  @click="runSocialAdminCycle(false)"
+                >
+                  Cek Sesuai Jam Shift
+                </button>
+              </div>
+
+              <div class="copy-box">
+                <strong>Tambah Target Postingan Viral Threads</strong>
+                <div class="target-form">
+                  <input
+                    v-model="targetInput"
+                    type="text"
+                    placeholder="ID Media Threads (mis. 18447960040180949)"
+                  />
+                  <input
+                    v-model="targetTopic"
+                    type="text"
+                    placeholder="Topik viral (opsional)"
+                  />
+                  <textarea
+                    v-model="targetSourceText"
+                    rows="2"
+                    placeholder="Cuplikan isi postingan agar komentar & pilihan produk relevan"
+                  ></textarea>
+                  <button
+                    type="button"
+                    class="daily-btn"
+                    :disabled="!targetInput.trim() || addingTarget"
+                    @click="submitViralTarget"
+                  >
+                    {{ addingTarget ? 'Menyimpan...' : '+ Tambah ke Antrean Viral' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="(socialAdminStatus.live_viral_topics || []).length" class="copy-box">
+                <strong>Topik Ramai Saat Ini (Indonesia)</strong>
+                <p>{{ socialAdminStatus.live_viral_topics.join(' · ') }}</p>
+              </div>
+
+              <div class="task-list" v-if="(socialAdminStatus.recent_logs || []).length">
+                <h3>Log Komentar &amp; Balasan Terbaru</h3>
+                <div
+                  v-for="log in socialAdminStatus.recent_logs.slice(0, 8)"
+                  :key="log.id || log.created_at"
+                  class="copy-box"
+                >
+                  <div class="asset-head">
+                    <strong>{{ log.action_type }} · {{ log.status }}</strong>
+                    <span>{{ formatDate(log.created_at) }}</span>
+                  </div>
+                  <p v-if="log.comment_text">{{ log.comment_text }}</p>
+                  <p v-else-if="log.safety_reason">{{ log.safety_reason }}</p>
+                  <small v-if="log.affiliate_url">Affiliate: {{ log.affiliate_url }}</small>
+                </div>
               </div>
             </div>
           </template>
@@ -1641,6 +1865,31 @@ h3 {
   color: #cbd5e1;
   overflow-x: auto;
   font-size: 11px;
+}
+
+.social-admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.target-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.target-form input,
+.target-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 12px;
 }
 
 @media (max-width: 1050px) {

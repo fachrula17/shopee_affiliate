@@ -5,6 +5,10 @@ from uuid import UUID
 
 from app.agents.manager_agent import create_agent_run
 from app.agents.research_agent import select_daily_recommended_products
+from app.agents.social_admin_agent import (
+    is_within_active_hours,
+    run_threads_social_admin_cycle,
+)
 from app.integrations.telegram_service import (
     send_product_approval_message_sync,
     send_telegram_message,
@@ -358,3 +362,30 @@ async def product_worker_loop() -> None:
         except Exception as exc:
             print(f"Product worker loop error: {exc}")
             await asyncio.sleep(interval)
+
+
+async def social_admin_loop() -> None:
+    """
+    Background worker untuk Admin Sosial Media Threads.
+    Aktif setiap hari pada jam 08:00-10:00, 12:00-13:00, dan 18:00-21:00 WIB.
+    Di luar jam tersebut worker otomatis idle/tidur sampai jadwal berikutnya.
+    """
+    interval = max(60, int(os.getenv("SOCIAL_ADMIN_INTERVAL_SECONDS", "600")))
+
+    while True:
+        try:
+            if is_within_active_hours():
+                await asyncio.to_thread(
+                    run_threads_social_admin_cycle,
+                    False,
+                    2,
+                    3,
+                )
+                await asyncio.sleep(interval)
+            else:
+                await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Social admin loop error: {exc}")
+            await asyncio.sleep(60)

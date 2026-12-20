@@ -34,9 +34,12 @@ const platformInfo = [
 const selectedAccount = ref(null)
 const detailLoading = ref(false)
 
-async function loadAccounts() {
+async function loadAccounts(clearAlerts = true) {
   loading.value = true
-  error.value = ''
+  if (clearAlerts) {
+    error.value = ''
+    notice.value = ''
+  }
 
   try {
     const [statusResponse, accountsResponse] = await Promise.all([
@@ -194,7 +197,7 @@ function handleOAuthCallbackQuery() {
       error.value = String(route.query.message || 'Otorisasi Threads gagal.')
     }
     router.replace({ query: {} })
-    return
+    return true
   }
 
   if (fbOauthStatus) {
@@ -205,12 +208,15 @@ function handleOAuthCallbackQuery() {
       error.value = String(route.query.message || 'Otorisasi Facebook gagal.')
     }
     router.replace({ query: {} })
+    return true
   }
+
+  return false
 }
 
 onMounted(() => {
-  handleOAuthCallbackQuery()
-  loadAccounts()
+  const hasOAuthQuery = handleOAuthCallbackQuery()
+  loadAccounts(!hasOAuthQuery)
 })
 </script>
 
@@ -225,7 +231,7 @@ onMounted(() => {
       <button
         class="refresh-btn"
         :disabled="loading"
-        @click="loadAccounts"
+        @click="loadAccounts(true)"
       >
         {{ loading ? 'Memuat...' : '↻ Refresh' }}
       </button>

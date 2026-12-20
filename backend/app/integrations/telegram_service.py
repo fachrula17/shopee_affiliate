@@ -383,13 +383,12 @@ async def edit_telegram_message(
 ) -> dict:
     _require_telegram_token()
 
+    reply_markup = {"inline_keyboard": []}
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
         "text": text,
-        "reply_markup": {
-            "inline_keyboard": [],
-        },
+        "reply_markup": reply_markup,
     }
 
     async with httpx.AsyncClient(timeout=30) as client:
@@ -397,6 +396,23 @@ async def edit_telegram_message(
             f"{TELEGRAM_API_URL}/editMessageText",
             json=payload,
         )
+
+        # Pesan approval berbasis video/foto memakai caption, bukan text.
+        if response.status_code == 400 and "no text in the message to edit" in response.text.lower():
+            caption_text = text if len(text) <= 1024 else f"{text[:1021]}..."
+            response = await client.post(
+                f"{TELEGRAM_API_URL}/editMessageCaption",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "caption": caption_text,
+                    "reply_markup": reply_markup,
+                },
+            )
+
+        if response.status_code == 400 and "message is not modified" in response.text.lower():
+            return {"ok": True, "not_modified": True}
+
         response.raise_for_status()
 
         result = response.json()

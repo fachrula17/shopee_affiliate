@@ -287,9 +287,15 @@ def exchange_facebook_code(code: str) -> dict:
             detail=f"Komunikasi dengan Facebook Graph API gagal: {str(exc)}",
         )
     except (ValueError, TypeError) as exc:
+        msg = str(exc)
+        if "client secret" in msg.lower():
+            msg = (
+                f"{msg} — Pastikan FACEBOOK_APP_SECRET di .env/Vercel diisi dengan "
+                "App Secret dari Meta App Settings > Basic (bukan Threads App Secret)."
+            )
         raise HTTPException(
             status_code=502,
-            detail=f"Autentikasi Facebook tidak valid: {str(exc)}",
+            detail=f"Autentikasi Facebook tidak valid: {msg}",
         )
 
 

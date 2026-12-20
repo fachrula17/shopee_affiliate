@@ -55,6 +55,7 @@ from app.services.scheduler_service import (
     product_worker_loop,
     run_daily_automation,
     run_research_approval_slot,
+    social_admin_loop,
 )
 from app.services.orchestrator import (
     get_agent_run_detail,
@@ -73,6 +74,8 @@ from app.services.social_account_service import (
     disconnect_social_account,
 )
 from app.integrations.facebook_routes import router as facebook_router
+from app.integrations.social_admin_routes import router as social_admin_router
+from app.agents.social_admin_agent import run_threads_social_admin_cycle
 from app.services.browserless_service import (
     is_browserless_configured,
     test_browserless_connection,
@@ -112,14 +115,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(facebook_router)
+app.include_router(social_admin_router)
 
 telegram_polling_task = None
 daily_scheduler_task = None
 product_worker_task = None
+social_admin_task = None
 
 @app.on_event("startup")
 async def start_telegram_polling():
-    global telegram_polling_task, daily_scheduler_task, product_worker_task
+    global telegram_polling_task, daily_scheduler_task, product_worker_task, social_admin_task
 
     is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
     if is_serverless:
@@ -153,9 +158,18 @@ async def start_telegram_polling():
             product_worker_loop()
         )
 
+    enable_social_admin = os.getenv(
+        "ENABLE_SOCIAL_ADMIN_WORKER", "false"
+    ).lower() == "true"
+
+    if enable_social_admin and social_admin_task is None:
+        social_admin_task = asyncio.create_task(
+            social_admin_loop()
+        )
+
 @app.on_event("shutdown")
 async def stop_telegram_polling():
-    global telegram_polling_task, daily_scheduler_task, product_worker_task
+    global telegram_polling_task, daily_scheduler_task, product_worker_task, social_admin_task
 
     if telegram_polling_task is not None:
         telegram_polling_task.cancel()
@@ -186,6 +200,16 @@ async def stop_telegram_polling():
             pass
 
         product_worker_task = None
+
+    if social_admin_task is not None:
+        social_admin_task.cancel()
+
+        try:
+            await social_admin_task
+        except asyncio.CancelledError:
+            pass
+
+        social_admin_task = None
 
 def db() -> Client:
     try:
@@ -1083,6 +1107,16 @@ def trigger_waiting_products_worker(
 ):
     _verify_cron_auth(x_cron_secret, authorization)
     return process_waiting_products(limit=max(1, min(limit, 10)))
+
+
+@app.api_route("/automation/run-social-admin", methods=["GET", "POST"])
+def trigger_social_admin_worker(
+    force: bool = False,
+    x_cron_secret: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    _verify_cron_auth(x_cron_secret, authorization)
+    return run_threads_social_admin_cycle(force=force)
 
 
 @app.get("/affiliate-catalog")

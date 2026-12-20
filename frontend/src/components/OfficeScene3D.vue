@@ -16,6 +16,10 @@ const props = defineProps({
   selectedAgent: {
     type: String,
     default: 'manager'
+  },
+  socialAdminStatus: {
+    type: Object,
+    default: () => ({})
   }
 })
 
@@ -69,7 +73,7 @@ const STATION_DEFS = [
     name: 'video',
     label: 'Video',
     role: 'Storyboard',
-    pos: [-3.6, 0, 2.6],
+    pos: [-5.4, 0, 2.6],
     rotY: Math.PI,
     accent: 0xf97316
   },
@@ -77,7 +81,7 @@ const STATION_DEFS = [
     name: 'quality',
     label: 'Quality',
     role: 'QA Gate',
-    pos: [0, 0, 2.6],
+    pos: [-1.8, 0, 2.6],
     rotY: Math.PI,
     accent: 0x10b981
   },
@@ -85,9 +89,17 @@ const STATION_DEFS = [
     name: 'publishing',
     label: 'Publishing',
     role: 'Queue & Dispatch',
-    pos: [3.6, 0, 2.6],
+    pos: [1.8, 0, 2.6],
     rotY: Math.PI,
     accent: 0xeab308
+  },
+  {
+    name: 'social_admin',
+    label: 'Admin Sosmed',
+    role: 'Threads Community',
+    pos: [5.4, 0, 2.6],
+    rotY: Math.PI,
+    accent: 0xf43f5e
   }
 ]
 
@@ -98,13 +110,16 @@ const WORKFLOW_ORDER = [
   'design',
   'video',
   'quality',
-  'publishing'
+  'publishing',
+  'social_admin'
 ]
 
 const STATUS_COLORS = {
   idle: 0x475569,
   queued: 0x64748b,
   running: 0x38bdf8,
+  active_shift: 0xf43f5e,
+  dancing: 0xa855f7,
   done: 0x22c55e,
   waiting_approval: 0xf59e0b,
   completed: 0x22c55e,
@@ -117,6 +132,8 @@ const STATUS_LABELS = {
   idle: 'Standby',
   queued: 'Antre',
   running: 'Bekerja...',
+  active_shift: 'Aktif (Threads)',
+  dancing: '💃 Off-Shift (Joget)',
   done: 'Tidur (Selesai)',
   waiting_approval: 'Menunggu Approval',
   completed: 'Tidur (Selesai)',
@@ -134,9 +151,16 @@ const stationStatuses = computed(() => {
   }
 
   for (const def of STATION_DEFS) {
-    map[def.name] = def.name === 'manager'
-      ? (props.runStatus || 'idle')
-      : (taskLookup[def.name] || 'idle')
+    if (def.name === 'manager') {
+      map[def.name] = props.runStatus || 'idle'
+    } else if (def.name === 'social_admin') {
+      const sa = props.socialAdminStatus || {}
+      map[def.name] = sa.is_running
+        ? 'running'
+        : (sa.shift?.office_status || 'dancing')
+    } else {
+      map[def.name] = taskLookup[def.name] || 'idle'
+    }
   }
 
   return map
@@ -552,18 +576,18 @@ function createManagerPatrol() {
 
   // Jalur patroli mengitari lorong tengah, tidak melewati meja.
   const patrolPoints = [
-    new THREE.Vector3(-6.4, 0, -0.1),
-    new THREE.Vector3(-6.4, 0, 1.0),
-    new THREE.Vector3(-5.0, 0, 4.2),
-    new THREE.Vector3(-2.0, 0, 4.35),
-    new THREE.Vector3(2.0, 0, 4.35),
-    new THREE.Vector3(5.0, 0, 4.2),
-    new THREE.Vector3(6.4, 0, 1.0),
-    new THREE.Vector3(6.4, 0, -0.1),
-    new THREE.Vector3(5.0, 0, -3.4),
-    new THREE.Vector3(2.0, 0, -3.8),
-    new THREE.Vector3(-2.0, 0, -3.8),
-    new THREE.Vector3(-5.0, 0, -3.4)
+    new THREE.Vector3(-7.2, 0, -0.1),
+    new THREE.Vector3(-7.2, 0, 1.0),
+    new THREE.Vector3(-5.8, 0, 4.55),
+    new THREE.Vector3(-2.0, 0, 4.65),
+    new THREE.Vector3(2.0, 0, 4.65),
+    new THREE.Vector3(5.8, 0, 4.55),
+    new THREE.Vector3(7.2, 0, 1.0),
+    new THREE.Vector3(7.2, 0, -0.1),
+    new THREE.Vector3(5.8, 0, -3.8),
+    new THREE.Vector3(2.0, 0, -3.95),
+    new THREE.Vector3(-2.0, 0, -3.95),
+    new THREE.Vector3(-5.8, 0, -3.8)
   ]
 
   managerPatrolPath = new THREE.CatmullRomCurve3(
@@ -922,6 +946,9 @@ function animate() {
 
     station.beacon.rotation.y = elapsed * 1.4
     station.zzzGroup.visible = false
+    station.avatarGroup.rotation.z = 0
+    station.leftArm.rotation.z = 0
+    station.rightArm.rotation.z = 0
 
     if (status === 'running') {
       const pulse = 0.65 + 0.45 * Math.sin(elapsed * 6)
@@ -970,6 +997,59 @@ function animate() {
         station.head.rotation.y =
           Math.sin(elapsed * 3) * 0.26
       }
+    } else if (status === 'active_shift') {
+      const scanWave = Math.sin(elapsed * 2.2)
+
+      station.ledMat.emissiveIntensity = 1.15 + 0.3 * Math.sin(elapsed * 3.5)
+      station.screenMat.emissiveIntensity = 0.65 + 0.25 * Math.sin(elapsed * 4.5)
+      station.visorMat.emissiveIntensity = 1.25
+      station.beacon.position.y = 1.9 + Math.sin(elapsed * 3) * 0.06
+
+      station.avatarGroup.position.set(
+        Math.sin(elapsed * 1.4) * 0.025,
+        0.51 + Math.abs(Math.sin(elapsed * 2.8)) * 0.025,
+        -0.48
+      )
+      station.avatarGroup.rotation.x = 0.08
+      station.avatarGroup.rotation.y = scanWave * 0.16
+
+      station.leftArm.rotation.x =
+        -Math.PI / 2.7 + Math.sin(elapsed * 10) * 0.16
+      station.rightArm.rotation.x =
+        -Math.PI / 2.7 - Math.sin(elapsed * 10) * 0.16
+
+      station.head.rotation.x = -0.02
+      station.head.rotation.y = scanWave * 0.24
+    } else if (status === 'dancing') {
+      const beat = elapsed * 9.0
+      const sway = elapsed * 4.5
+      const discoHue = (elapsed * 0.25) % 1
+
+      station.ledMat.color.setHSL(discoHue, 0.85, 0.6)
+      station.ledMat.emissive.setHSL(discoHue, 0.85, 0.55)
+      station.ledMat.emissiveIntensity = 1.1 + Math.abs(Math.sin(beat)) * 0.65
+      station.screenMat.emissiveIntensity = 0.45 + Math.abs(Math.sin(beat)) * 0.3
+      station.visorMat.emissiveIntensity = 1.2
+      station.beacon.position.y = 1.98 + Math.abs(Math.sin(beat)) * 0.1
+      station.beacon.rotation.y = elapsed * 3.8
+
+      // Berdiri sambil joget-joget santai di area meja sampai shift berikutnya tiba
+      station.avatarGroup.position.set(
+        Math.sin(sway) * 0.18,
+        0.9 + Math.abs(Math.sin(beat)) * 0.12,
+        -0.62
+      )
+      station.avatarGroup.rotation.x = 0
+      station.avatarGroup.rotation.y = Math.sin(sway) * 0.46
+      station.avatarGroup.rotation.z = Math.sin(sway) * 0.14
+
+      station.leftArm.rotation.x = -Math.PI * 0.62 + Math.sin(beat) * 0.55
+      station.rightArm.rotation.x = -Math.PI * 0.62 - Math.sin(beat) * 0.55
+      station.leftArm.rotation.z = -0.32 + Math.sin(sway) * 0.22
+      station.rightArm.rotation.z = 0.32 + Math.sin(sway) * 0.22
+
+      station.head.rotation.x = Math.sin(beat) * 0.12
+      station.head.rotation.y = Math.sin(sway) * 0.28
     } else if (status === 'done' || status === 'completed') {
       const breath = Math.sin(elapsed * 1.6 + def.pos[0])
 
@@ -1127,7 +1207,7 @@ function animate() {
 }
 
 watch(
-  () => [props.tasks, props.runStatus, props.selectedAgent],
+  () => [props.tasks, props.runStatus, props.selectedAgent, props.socialAdminStatus],
   () => updateLabelProjections(),
   { deep: true }
 )
@@ -1193,9 +1273,11 @@ onBeforeUnmount(() => {
         <span class="badge-name">{{ info.label }}</span>
         <span class="badge-status">
           {{
-            info.status === 'done' || info.status === 'completed'
-              ? '💤 Tidur (Selesai)'
-              : (STATUS_LABELS[info.status] || info.status)
+            info.status === 'dancing'
+              ? '💃 Off-Shift (Joget)'
+              : (info.status === 'done' || info.status === 'completed'
+                  ? '💤 Tidur (Selesai)'
+                  : (STATUS_LABELS[info.status] || info.status))
           }}
         </span>
       </button>
@@ -1295,6 +1377,32 @@ onBeforeUnmount(() => {
 
 .agent-badge.status-running .badge-status {
   color: #7dd3fc;
+}
+
+.agent-badge.status-active_shift {
+  border-color: #f43f5e;
+}
+
+.agent-badge.status-active_shift .badge-dot {
+  background: #f43f5e;
+  box-shadow: 0 0 8px #f43f5e;
+}
+
+.agent-badge.status-active_shift .badge-status {
+  color: #fda4af;
+}
+
+.agent-badge.status-dancing {
+  border-color: #a855f7;
+}
+
+.agent-badge.status-dancing .badge-dot {
+  background: #a855f7;
+  box-shadow: 0 0 8px #a855f7;
+}
+
+.agent-badge.status-dancing .badge-status {
+  color: #d8b4fe;
 }
 
 .agent-badge.status-done .badge-dot,

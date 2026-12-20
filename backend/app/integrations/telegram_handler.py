@@ -96,6 +96,17 @@ async def _auto_publish_after_approval(chat_id: str, job_id: str) -> None:
             pass
 
 
+async def _safe_answer_callback(callback_id: str | None, text: str) -> bool:
+    if not callback_id:
+        return False
+    try:
+        await answer_telegram_callback(callback_id, text)
+        return True
+    except Exception as exc:
+        print(f"[Telegram] Gagal menjawab callback ({callback_id}): {exc}")
+        return False
+
+
 async def _safe_edit_message(chat_id: str, message_id: int | None, text: str) -> None:
     if message_id is None:
         return
@@ -103,6 +114,22 @@ async def _safe_edit_message(chat_id: str, message_id: int | None, text: str) ->
         await edit_telegram_message(chat_id, message_id, text)
     except Exception as exc:
         print(f"[Telegram] Gagal edit pesan ({message_id}): {exc}")
+
+
+def _get_job_snapshot(job_id: str) -> dict | None:
+    try:
+        normalized_id = str(UUID(job_id))
+    except (ValueError, TypeError):
+        return None
+    resp = (
+        db()
+        .table("publishing_jobs")
+        .select("id, platform, status, platform_post_id")
+        .eq("id", normalized_id)
+        .limit(1)
+        .execute()
+    )
+    return resp.data[0] if resp.data else None
 
 
 async def process_callback(callback: dict, await_tasks: bool = False):
@@ -123,7 +150,7 @@ async def process_callback(callback: dict, await_tasks: bool = False):
 
     # Batasi ke chat pribadi yang sudah dikonfigurasi.
     if chat.get("type") != "private" or chat_id != allowed_chat_id:
-        await answer_telegram_callback(
+        await _safe_answer_callback(
             callback_id,
             "Chat tidak diizinkan."
         )
@@ -142,11 +169,10 @@ async def process_callback(callback: dict, await_tasks: bool = False):
                 decision = result.get("decision", "")
                 if decision == "approved":
                     product_name = (result.get("product") or {}).get("name", "Produk")
-                    await answer_telegram_callback(
+                    answered = await _safe_answer_callback(
                         callback_id,
                         "Produk disetujui! Masuk antrean waiting untuk Copywriter.",
                     )
-                    answered = True
                     await _safe_edit_message(
                         chat_id,
                         message_id,
@@ -162,11 +188,10 @@ async def process_callback(callback: dict, await_tasks: bool = False):
                         )
                 else:
                     product_name = result.get("product_name") or result.get("catalog_id")
-                    await answer_telegram_callback(
+                    answered = await _safe_answer_callback(
                         callback_id,
                         "Produk ditolak & datanya dihapus.",
                     )
-                    answered = True
                     await _safe_edit_message(
                         chat_id,
                         message_id,
@@ -175,11 +200,10 @@ async def process_callback(callback: dict, await_tasks: bool = False):
                         "Data di katalog, tabel produk, dan file gambar terkait telah dihapus.",
                     )
             else:
-                await answer_telegram_callback(
+                answered = await _safe_answer_callback(
                     callback_id,
                     result.get("message", "Approval produk gagal."),
                 )
-                answered = True
             return
 
         result = await asyncio.to_thread(
@@ -196,11 +220,10 @@ async def process_callback(callback: dict, await_tasks: bool = False):
                 else "DITOLAK"
             )
 
-            await answer_telegram_callback(
+            answered = await _safe_answer_callback(
                 callback_id,
                 f"Konten {label}."
             )
-            answered = True
 
             await _safe_edit_message(
                 chat_id,
@@ -224,23 +247,71 @@ async def process_callback(callback: dict, await_tasks: bool = False):
                         )
                     )
         else:
-            await answer_telegram_callback(
+            # Recovery idempoten untuk retry webhook atau job yang sudah berstatus 'approved' tapi belum terpublikasi
+            if callback_data.startswith("approve:"):
+                raw_job_id = callback_data.split(":", 1)[1]
+                snapshot = await asyncio.to_thread(_get_job_snapshot, raw_job_id)
+                if snapshot:
+                    snap_status = snapshot.get("status")
+                    snap_platform = snapshot.get("platform")
+                    if snap_status == "approved" and snap_platform in ("threads", "facebook"):
+                        answered = await _safe_answer_callback(
+                            callback_id,
+                            "Konten sudah disetujui, melanjutkan auto-publish...",
+                        )
+                        await _safe_edit_message(
+                            chat_id,
+                            message_id,
+                            f"📋 SHOPEE AFFILIATE OFFICE\n\n"
+                            f"Status: DISETUJUI\n"
+                            f"Job ID: {snapshot.get('id')}"
+                        )
+                        if await_tasks:
+                            await _auto_publish_after_approval(
+                                chat_id=chat_id,
+                                job_id=str(snapshot["id"]),
+                            )
+                        else:
+                            asyncio.create_task(
+                                _auto_publish_after_approval(
+                                    chat_id=chat_id,
+                                    job_id=str(snapshot["id"]),
+                                )
+                            )
+                        return
+                    if snap_status == "publishing":
+                        answered = await _safe_answer_callback(
+                            callback_id,
+                            "Konten sedang diproses untuk dipublikasikan.",
+                        )
+                        return
+                    if snap_status == "published":
+                        answered = await _safe_answer_callback(
+                            callback_id,
+                            "Konten ini sudah dipublikasikan.",
+                        )
+                        await _safe_edit_message(
+                            chat_id,
+                            message_id,
+                            f"📋 SHOPEE AFFILIATE OFFICE\n\n"
+                            f"Status: PUBLISHED\n"
+                            f"Job ID: {snapshot.get('id')}"
+                        )
+                        return
+
+            answered = await _safe_answer_callback(
                 callback_id,
                 result.get("message", "Approval gagal.")
             )
-            answered = True
 
     except Exception as exc:
         print(f"[Telegram] Error memproses callback {callback_data}: {exc}")
         traceback.print_exc()
         if not answered:
-            try:
-                await answer_telegram_callback(
-                    callback_id,
-                    f"Gagal memproses approval: {str(exc)[:120]}"
-                )
-            except Exception:
-                pass
+            await _safe_answer_callback(
+                callback_id,
+                f"Gagal memproses approval: {str(exc)[:120]}"
+            )
 
 
 async def telegram_polling():

@@ -14,8 +14,20 @@ from app.integrations.facebook_routes import (
     facebook_oauth_callback,
     facebook_oauth_start,
 )
-from app.integrations.telegram_handler import _auto_publish_after_approval
+from app.integrations.telegram_handler import (
+    _auto_publish_after_approval,
+    process_callback,
+)
+from app.integrations.telegram_service import edit_telegram_message
 from test_threads_integration import FakeDB
+
+
+def _drive_coro(coro):
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    raise RuntimeError("Coroutine yielded unexpectedly in unit test.")
 
 
 class FacebookIntegrationTests(unittest.TestCase):
@@ -235,6 +247,91 @@ class FacebookIntegrationTests(unittest.TestCase):
         mock_pub.assert_called_once_with(job_id)
         mock_send.assert_awaited_once()
         self.assertIn("Auto-Publish Facebook Berhasil", mock_send.call_args.kwargs["message"])
+
+    def test_telegram_callback_continues_when_answer_callback_expired_and_recovers_approved(self):
+        job_id = str(uuid4())
+        store = {"publishing_jobs": [{"id": job_id, "platform": "facebook", "status": "approved"}]}
+        fake_db = FakeDB(store)
+
+        callback = {
+            "id": "cb_expired_1",
+            "data": f"approve:{job_id}",
+            "from": {"id": 922845707, "username": "owner"},
+            "message": {"message_id": 77, "chat": {"id": 922845707, "type": "private"}},
+        }
+
+        async def _inline_to_thread(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        # Case 1: answer_telegram_callback raises (e.g. 400 query too old), must STILL auto-publish Facebook
+        with patch.dict("os.environ", {"TELEGRAM_CHAT_ID": "922845707"}), patch(
+            "app.integrations.telegram_handler.db", return_value=fake_db
+        ), patch(
+            "app.integrations.telegram_handler.asyncio.to_thread", side_effect=_inline_to_thread
+        ), patch(
+            "app.integrations.telegram_handler.process_approval",
+            return_value={"success": True, "decision": "approved", "job_id": job_id},
+        ), patch(
+            "app.integrations.telegram_handler.answer_telegram_callback",
+            new=AsyncMock(side_effect=RuntimeError("400 query is too old")),
+        ), patch(
+            "app.integrations.telegram_handler.edit_telegram_message", new=AsyncMock()
+        ), patch(
+            "app.integrations.telegram_handler.publish_facebook_job",
+            return_value={"permalink": "https://www.facebook.com/555/posts/101"},
+        ) as mock_pub, patch(
+            "app.integrations.telegram_handler.send_telegram_message", new=AsyncMock()
+        ) as mock_send:
+            _drive_coro(process_callback(callback, await_tasks=True))
+
+        mock_pub.assert_called_once_with(job_id)
+        mock_send.assert_awaited_once()
+
+        # Case 2: Webhook retry when job is already status='approved' in DB -> resumes auto-publish
+        with patch.dict("os.environ", {"TELEGRAM_CHAT_ID": "922845707"}), patch(
+            "app.integrations.telegram_handler.db", return_value=fake_db
+        ), patch(
+            "app.integrations.telegram_handler.asyncio.to_thread", side_effect=_inline_to_thread
+        ), patch(
+            "app.integrations.telegram_handler.process_approval",
+            return_value={"success": False, "message": "Job tidak ditemukan atau sudah diproses."},
+        ), patch(
+            "app.integrations.telegram_handler.answer_telegram_callback", new=AsyncMock()
+        ), patch(
+            "app.integrations.telegram_handler.edit_telegram_message", new=AsyncMock()
+        ), patch(
+            "app.integrations.telegram_handler.publish_facebook_job",
+            return_value={"permalink": "https://www.facebook.com/555/posts/102"},
+        ) as mock_pub_retry, patch(
+            "app.integrations.telegram_handler.send_telegram_message", new=AsyncMock()
+        ):
+            _drive_coro(process_callback(callback, await_tasks=True))
+
+        mock_pub_retry.assert_called_once_with(job_id)
+
+    def test_edit_telegram_message_falls_back_to_edit_caption_for_video_messages(self):
+        resp_text_err = MagicMock(
+            status_code=400,
+            text='{"ok":false,"description":"Bad Request: there is no text in the message to edit"}',
+        )
+        resp_caption_ok = MagicMock(status_code=200)
+        resp_caption_ok.json.return_value = {"ok": True}
+
+        mock_async_client = MagicMock()
+        mock_async_client.__aenter__ = AsyncMock(return_value=mock_async_client)
+        mock_async_client.__aexit__ = AsyncMock(return_value=False)
+        mock_async_client.post = AsyncMock(side_effect=[resp_text_err, resp_caption_ok])
+
+        with patch(
+            "app.integrations.telegram_service.TELEGRAM_API_URL", "https://api.telegram.org/bot_test"
+        ), patch(
+            "app.integrations.telegram_service.httpx.AsyncClient", return_value=mock_async_client
+        ):
+            out = _drive_coro(edit_telegram_message("922", 10, "Status: DISETUJUI"))
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(mock_async_client.post.await_count, 2)
+        self.assertIn("/editMessageCaption", mock_async_client.post.await_args_list[1].args[0])
 
 
 if __name__ == "__main__":
